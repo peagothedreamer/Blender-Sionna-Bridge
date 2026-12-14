@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "frequency_hz": 3500000000.0,
+  "origin_m": [
+    -5.0,
+    0.0,
+    1.5
+  ],
+  "metres_per_unit": 1.0,
+  "nodes": [
+    {
+      "role": "RX",
+      "label": "RX",
+      "position": [
+        10.0,
+        0.0,
+        -3.0
+      ],
+      "orientation": [
+        0.0,
+        -0.0,
+        0.0
+      ],
+      "dbm": 30.0
+    },
+    {
+      "role": "TX",
+      "label": "TX",
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "orientation": [
+        0.0,
+        -0.0,
+        0.0
+      ],
+      "dbm": 30.0
+    }
+  ],
+  "materials": [
+    {
+      "file": "0000-concrete.ply",
+      "itu": "concrete",
+      "thickness_m": 0.1,
+      "triangles": 2,
+      "vertices": 4,
+      "bytes": 243
+    },
+    {
+      "file": "0001-brick.ply",
+      "itu": "brick",
+      "thickness_m": 0.1,
+      "triangles": 2,
+      "vertices": 4,
+      "bytes": 243
+    }
+  ],
+  "stats": {
+    "input_triangles": 2050,
+    "degenerate": 0,
+    "mesh_instances": 2,
+    "fallback_triangles": 0,
+    "output_triangles": 4,
+    "mesh_bytes": 486,
+    "shapes": 2,
+    "export_s": 0.0264376999984961
+  },
+  "tx_ant": 1,
+  "rx_ant": 1,
+  "simplify": true,
+  "solver": {
+    "max_depth": 0,
+    "samples_per_src": 50000,
+    "max_num_paths_per_src": 10000,
+    "seed": 42,
+    "refraction": false
+  }
+}

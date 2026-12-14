@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "frequency_hz": 3500000000.0,
+  "origin_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "metres_per_unit": 1.0,
+  "nodes": [
+    {
+      "role": "RX",
+      "label": "RX",
+      "position": [
+        80.0,
+        100.0,
+        80.0
+      ],
+      "orientation": [
+        0.0,
+        -0.0,
+        0.0
+      ],
+      "dbm": 30.0
+    },
+    {
+      "role": "RX",
+      "label": "RX.001",
+      "position": [
+        70.0,
+        -90.0,
+        60.0
+      ],
+      "orientation": [
+        0.0,
+        -0.0,
+        0.0
+      ],
+      "dbm": 30.0
+    },
+    {
+      "role": "TX",
+      "label": "TX",
+      "position": [
+        0.0,
+        0.0,
+        120.0
+      ],
+      "orientation": [
+        0.0,
+        -0.0,
+        0.0
+      ],
+      "dbm": 30.0
+    },
+    {
+      "role": "TX",
+      "label": "TX.001",
+      "position": [
+        -150.0,
+        30.0,
+        100.0
+      ],
+      "orientation": [
+        0.0,
+        -0.0,
+        0.0
+      ],
+      "dbm": 30.0
+    }
+  ],
+  "materials": [
+    {
+      "file": "0000-marble.ply",
+      "itu": "marble",
+      "thickness_m": 0.1,
+      "triangles": 53826,
+      "vertices": 53805,
+      "bytes": 1345575
+    },
+    {
+      "file": "0001-metal.ply",
+      "itu": "metal",
+      "thickness_m": 0.1,
+      "triangles": 22215,
+      "vertices": 26913,
+      "bytes": 611928
+    },
+    {
+      "file": "0002-concrete.ply",
+      "itu": "concrete",
+      "thickness_m": 0.1,
+      "triangles": 2760,
+      "vertices": 1453,
+      "bytes": 53491
+    }
+  ],
+  "stats": {
+    "input_triangles": 268041,
+    "degenerate": 12,
+    "mesh_instances": 4735,
+    "fallback_triangles": 0,
+    "output_triangles": 78801,
+    "mesh_bytes": 2010994,
+    "shapes": 3,
+    "export_s": 12.490467700001318
+  },
+  "tx_ant": 4,
+  "rx_ant": 2,
+  "simplify": true,
+  "solver": {
+    "max_depth": 2,
+    "samples_per_src": 100000,
+    "max_num_paths_per_src": 10000,
+    "seed": 42,
+    "refraction": false
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "native": [
+    {
+      "seconds": 1.6557876380393282,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 515728
+    },
+    {
+      "seconds": 1.789220903068781,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 516072
+    },
+    {
+      "seconds": 1.6567271940875798,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 516700
+    }
+  ],
+  "batch": [
+    {
+      "seconds": 0.16169753298163414,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 459372
+    },
+    {
+      "seconds": 0.16238307999446988,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 460640
+    },
+    {
+      "seconds": 0.16614055098034441,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 460164
+    }
+  ],
+  "simplified": [
+    {
+      "seconds": 0.15523874305654317,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 452112
+    },
+    {
+      "seconds": 0.15403908491134644,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 451788
+    },
+    {
+      "seconds": 0.15706273692194372,
+      "objects": 3,
+      "variant": "cuda_ad_mono_polarized",
+      "rss_kib": 452116
+    }
+  ]
+}

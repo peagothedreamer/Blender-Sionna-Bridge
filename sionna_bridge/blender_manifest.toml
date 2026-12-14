@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "sionna_bridge"
+version = "1.0.1"
+name = "Sionna Bridge"
+tagline = "Export radio scenes and trace channels locally or via SSH"
+maintainer = "Blender Sionna Bridge contributors"
+type = "add-on"
+tags = ["Import-Export", "3D View"]
+blender_version_min = "4.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Write radio scenes, meshes and simulation results"
+network = "Run the optional SSH simulation on a user-selected server"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]
