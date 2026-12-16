@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>信道分析 · Sionna Bridge</title>
+<style>
+:root{--ink:#132e41;--teal:#007b75;--muted:#506577;--paper:#f3f6f8;--line:#d7e1e7}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1280px,94vw);margin:0 auto 58px}header{margin:0 0 26px;background:#102e41;color:white;padding:28px 3vw}
+header>div{max-width:1280px;margin:auto}header b{font-size:12px;letter-spacing:2px;color:#80dcd3}
+h1{font-size:clamp(21px,3vw,36px);margin:6px 0;letter-spacing:-.02em;overflow-wrap:anywhere}
+header p{margin:0;color:#cfdfeb}h2{font-size:21px;margin:28px 0 8px}h2 b{font:600 14px monospace;color:var(--teal);margin-right:12px}
+h3{font-size:16px;margin:0 0 10px}.cards,.pairs{display:grid;gap:14px}.cards{grid-template-columns:repeat(5,minmax(0,1fr))}
+.pairs{grid-template-columns:repeat(2,minmax(0,1fr))}section,article,.stat{padding:18px;background:white;border:1px solid var(--line);border-radius:11px;break-inside:avoid}
+.stat span,small,.caption{font-size:13px;color:var(--muted)}.stat strong{display:block;font-size:clamp(16px,2vw,26px);margin-top:5px;font-weight:650}.caption{margin:0 0 12px}
+#notice{background:#fff4d9;color:#734314;padding:12px 18px;border-left:4px solid #e68c16;margin:14px 0}
+canvas{display:block;width:100%;height:252px}.readout{height:24px;color:var(--teal);font:12px/24px Consolas,"Microsoft YaHei",monospace;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+section{margin-top:14px}.legend{display:flex;align-items:center;flex-wrap:wrap;gap:5px 14px;font-size:12px;color:var(--muted)}
+i{display:inline-block;height:9px;width:9px;border-radius:50%;margin-right:5px}
+.scroll{max-height:410px;overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:right;font-size:13px}th,td{padding:8px 12px;border-bottom:1px solid var(--line)}
+th{background:#edf3f6;position:sticky;top:0;font-weight:600}td:nth-child(2),th:nth-child(2){text-align:left}
+tr:hover{background:#edf9f7}button,select{color:var(--ink);background:white;border-radius:6px;border:1px solid #a3bbc7;padding:6px 10px;font:inherit;font-size:13px}button{cursor:pointer}button:disabled{opacity:.4}
+.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}footer{margin-top:24px;font-size:13px;color:var(--muted)}
+@media(max-width:880px){.cards{grid-template-columns:repeat(3,1fr)}.pairs{grid-template-columns:minmax(0,1fr)}.stat{padding:12px}}
+@media(max-width:530px){.cards{grid-template-columns:repeat(2,1fr)}article{padding:12px}.readout{font-size:11px}}
+@media print{body{background:white}header{background:white;color:var(--ink);padding:6px 0}header p,header b{color:var(--ink)}.pairs{grid-template-columns:repeat(2,minmax(0,1fr))}canvas{height:190px}.cards{grid-template-columns:repeat(5,1fr)}.stat{padding:8px}.scroll{max-height:none}h2{break-after:avoid}section{break-inside:auto}button{display:none}}
+</style></head><body>
+<header><div><b>SIONNA BRIDGE &nbsp; / &nbsp; CHANNEL ANALYSIS</b><h1 id="title"></h1><p id="subtitle"></p></div></header>
+<main>
+<div id="stats" class="cards"></div><p id="notice" hidden></p>
+<h2><b>01</b>冲激响应与时延</h2><p id="t-note" class="caption"></p>
+<div class="pairs" id="time"></div>
+<h2><b>02</b>频率响应</h2><p class="caption" id="f-note"></p><div class="pairs" id="freq"></div>
+<h2><b>03</b>到达角与出发角</h2><p id="a-note" class="caption"></p>
+<div class="pairs" id="angles"></div>
+<h2><b>04</b>空间信道与奇异值</h2><p class="caption" id="s-note"></p>
+<div class="pairs" id="spatial"></div>
+<h2><b>05</b>逐径记录</h2>
+<section><div class="tools"><select id="select" aria-label="按传播类型筛选"></select>
+<button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+<div class="scroll"><table><thead><tr><th>槽位</th><th>交互序列</th><th>时延 / ns</th><th>功率 / dB</th><th>幅度</th><th>相位 / °</th><th>AoA 方位 / °</th><th>AoA 仰角 / °</th><th>AoD 方位 / °</th><th>AoD 仰角 / °</th></tr></thead><tbody id="paths"></tbody></table></div>
+</section>
+<footer>相位为主值，零幅度处无定义。功率与增益按端口对平均，未计入发射功率。图表按线性量计算后转 dB 显示，空格与灰色表示无功率或无数据。报告可离线查看。完整复数矩阵、逐径数据和计算参数见同目录的 channel.npz、CSV 与 summary.json。</footer>
+</main>
+<script type="application/json" id="data">__SRT_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), D=JSON.parse($("data").textContent),M=D.meta;
+const add=(parent,tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;parent.append(el);return el};
+const fmt=(v,n=2)=>Number.isFinite(v)?(+v.toFixed(n)).toString():"—", log=(v,k=10)=>v>0?k*Math.log10(v):null;
+const db=a=>a.map(v=>log(v)),db20=a=>a.map(v=>log(v,20));
+const colors=["#007e76","#b0590a","#4159a7","#bb4868","#647f12","#1778ad","#753f88","#634b41"];
+const kinds={0:"直达",1:"镜面反射",2:"漫反射",4:"折射",8:"绕射",16:"混合",32:"未知"};
+const eventName={LOS:"直达",SPEC:"镜面",DIFFUSE:"漫反射",REFRACT:"折射",DIFFRACT:"绕射",UNKNOWN:"未知"};
+$("title").textContent=M.tx+"  →  "+M.rx;
+$("subtitle").textContent=fmt(M.frequency_hz/1e9,6)+" GHz    ·    "+M.nr+" × "+M.nt+" 端口 (RX × TX)    ·    第 "+M.run+" 组    ·    "+(M.engine.used||"历史结果");
+for(const [label,v,unit] of [["有效路径",M.paths," 条"],["链路增益",M.gain_db," dB"],["首径时延",M.first_ns," ns"],["RMS 时延扩展",M.rms_ns," ns"],["中心频点有效秩",M.center_rank," / "+Math.min(M.nr,M.nt)]]){
+ const el=add($("stats"),"div",undefined,"stat");add(el,"span",label);add(el,"strong",fmt(v)+(v==null?"":unit));
+}
+let warnings=[];
+if(M.issues.length)warnings.push("核验异常（"+M.issues.join(", ")+"），请检查求解记录。");
+if(M.gain_db==null)warnings.push("本链路无有效信号。");
+if(!M.observed)warnings.push("本次未记录候选计数，无法判断容量是否触顶。");
+if(M.paths>D.t.length)warnings.push("网页仅展示功率最强的 6000 条路径，统计量与导出文件使用全部有效路径。");
+if(M.engine.fallback||M.engine.sparse_fallback||M.engine.field_fallback)warnings.push("本次求解发生引擎回退。");
+if(warnings.length){$("notice").hidden=false;$("notice").textContent=warnings.join(" ")}
+$("t-note").textContent="CIR 展示 TX 端口 "+M.tx_port+" 到 RX 端口 "+M.rx_port+" 的复系数幅度。PDP 按 "+fmt(M.bin_ns,4)+" ns 分箱，非相干累加各径功率。时延保留绝对传播时间。";
+$("f-note").textContent="相同端口对的相干叠加，横轴为相对载频的基带频偏。带宽 "+fmt(M.bandwidth_mhz)+" MHz，共 "+D.f.length+" 点。";
+$("a-note").textContent=({solver:"求解器输出",geometry:"由路径折点回算",unavailable:"此结果缺少方向信息，请重新求解"})[M.angle_source]+"。方位角从世界 +X 向 +Y 增大，仰角朝 +Z 为正。接收端朝来波方向观察。每格 "+M.angle_deg+"°。";
+$("s-note").textContent="矩阵的行是 RX 端口，列是 TX 端口。有效秩统计比最大奇异值低不到 "+fmt(M.rank_db)+" dB 的模式。中心频点条件数 "+(M.center_condition==null?(M.center_rank?"∞":"未定义"):fmt(M.center_condition))+"。"+(Math.min(M.nr,M.nt)>8?"网页展示前 8 个奇异值。":"");
+const redraw=[];
+function frame(group,label,legend=[]){
+ const box=add($(group),"article");add(box,"h3",label);
+ if(legend.length){const l=add(box,"div",undefined,"legend");legend.forEach((name,i)=>{const item=add(l,"span");const dot=add(item,"i");dot.style.background=colors[i];add(item,"span",name)})}
+ const canvas=add(box,"canvas");canvas.setAttribute("aria-label",label);
+ const hint=add(box,"div","移动指针读取数值","readout");
+ return function(draw){
+  function render(){
+   const w=Math.round(canvas.clientWidth),h=Math.round(canvas.clientHeight),r=Math.min(2,window.devicePixelRatio||1);
+   canvas.width=w*r;canvas.height=h*r;
+   const c=canvas.getContext("2d");c.scale(r,r);c.font='12px "Segoe UI", sans-serif';c.lineWidth=1;
+   const area={l:61,t:14,r:w-21,b:h-40,w:w-82,h:h-54};
+   draw(c,area,(fn)=>{canvas.onpointermove=e=>{const box=canvas.getBoundingClientRect();const text=fn(e.clientX-box.left,e.clientY-box.top);hint.textContent=text||"移动指针读取数值"}})
+  }
+  redraw.push(render);render();
+ }
+}
+function text(c,x,y,s,align="center",color="#536878"){c.fillStyle=color;c.textAlign=align;c.fillText(s,x,y)}
+function stroke(c,x,y,X,Y,color){c.beginPath();c.moveTo(x,y);c.lineTo(X,Y);c.strokeStyle=color;c.stroke()}
+function axes(c,a,x0,x1,y0,y1,xlabel,grid=true){
+ const n=a.w>365?5:3;
+ for(let k=0;k<=n;k++){
+  const x=a.l+a.w*k/n;
+  if(grid)stroke(c,x,a.t,x,a.b,"#e3e9ee");
+  text(c,x,a.b+17,fmt(x0+(x1-x0)*k/n,2))
+ }
+ for(let k=0;k<=4;k++){
+  const y=a.b-a.h*k/4;
+  if(grid)stroke(c,a.l,y,a.r,y,"#e3e9ee");
+  text(c,a.l-8,y+4,fmt(y0+(y1-y0)*k/4,2),"right")
+ }
+ text(c,(a.r+a.l)/2,a.b+37,xlabel)
+}
+function range(values){
+ let lo=Infinity,hi=-Infinity;
+ for(const v of values)if(Number.isFinite(v)){lo=Math.min(lo,v);hi=Math.max(hi,v)}
+ return [lo,hi]
+}
+function line(group,label,x,ys,xlabel,opts={}){
+ frame(group,label,opts.legend)((c,a,listen)=>{
+  let [x0,x1]=range(x),[y0,y1]=range(ys.flat());
+  if(y0===Infinity){text(c,(a.l+a.r)/2,a.t+a.h/2,"无有效数据");return}
+  if(x0===x1){x0-=.5;x1+=.5}
+  if(opts.y){[y0,y1]=opts.y}else{let dy=Math.max(1,(y1-y0)*.1);y0-=dy;y1+=dy}
+  const X=v=>a.l+a.w*(v-x0)/(x1-x0), Y=v=>a.b-a.h*(v-y0)/(y1-y0);
+  axes(c,a,x0,x1,y0,y1,xlabel);
+  ys.forEach((y,i)=>{
+   const color=colors[i];c.lineWidth=opts.stem?1.6:2;c.beginPath();let prev=null;
+   for(let j=0;j<x.length;j++){
+    if(!Number.isFinite(y[j])){prev=null;continue}
+    if(opts.stem||opts.points){
+     const px=X(x[j]),py=Y(y[j]);
+     if(opts.stem)stroke(c,px,a.b,px,py,color);
+     c.fillStyle=color;c.beginPath();c.arc(px,py,opts.points?1.8:3.4,0,Math.PI*2);c.fill()
+    }else{
+     if(prev==null||(opts.wrap&&Math.abs(prev-y[j])>180))c.moveTo(X(x[j]),Y(y[j]));
+     else c.lineTo(X(x[j]),Y(y[j]));
+     prev=y[j]
+    }
+   }
+   if(!opts.stem&&!opts.points){c.strokeStyle=color;c.stroke()}
+  });
+  listen((mx,my)=>{
+   let best=Infinity,desc="";
+   ys.forEach((y,i)=>x.forEach((v,k)=>{if(Number.isFinite(y[k])){
+    let dist=Math.hypot(X(v)-mx,(Y(y[k])-my)*.28);
+    if(dist<best){best=dist;desc=(opts.legend?opts.legend[i]+"  ":"")+"x = "+fmt(v,4)+"    y = "+fmt(y[k],4)+(opts.stem&&opts.slots?"    #"+opts.slots[k]:"")}
+   }}));return desc
+  })
+ })
+}
+const stops=[[27,48,85],[35,100,149],[10,153,154],[125,199,135],[245,211,93],[226,84,46]];
+function palette(x){
+ const q=Math.max(0,Math.min(.999999,x))*(stops.length-1),i=Math.floor(q);
+ return "rgb("+stops[i].map((z,k)=>Math.round(z+(stops[i+1][k]-z)*(q-i))).join(",")+")"
+}
+function heat(group,label,values,matrix=false,phase=false){
+ frame(group,label)((c,a,listen)=>{
+  const rows=values.length,cols=values[0].length,dx=a.w/cols,dy=a.h/rows;
+  let [v0,v1]=range(values.flat());
+  if(v0===Infinity){text(c,(a.l+a.r)/2,a.t+a.h/2,"无有效数据");return}
+  if(phase){v0=-180;v1=180}else if(v1-v0<1)v0=v1-1;
+  const y=i=>matrix?a.t+i*dy:a.b-(i+1)*dy;
+  for(let i=0;i<rows;i++)for(let j=0;j<cols;j++){
+   const v=values[i][j],f=(v-v0)/(v1-v0);
+   c.fillStyle=v==null?"#e8eef2":palette(f);c.fillRect(a.l+j*dx,y(i),dx+.35,dy+.35);
+   if(matrix&&dx>52&&dy>20)text(c,a.l+(j+.5)*dx,y(i)+dy/2+4,fmt(v,1),"center",v==null||f>.47?"#102e41":"white")
+  }
+  if(matrix){
+   for(let j=0;j<cols;j+=Math.ceil(cols/12))text(c,a.l+(j+.5)*dx,a.b+16,"T"+(j+1));
+   for(let i=0;i<rows;i+=Math.ceil(rows/8))text(c,a.l-8,y(i)+dy/2+4,"R"+(i+1),"right")
+  }else{
+   for(let k=0;k<=4;k++){
+    text(c,a.l+a.w*k/4,a.b+16,(-180+90*k)+"°");
+    text(c,a.l-8,a.b-a.h*k/4+4,(-90+45*k)+"°","right")
+   }
+  }
+  const cx=(a.l+a.r)/2;
+  for(let k=0;k<100;k++){c.fillStyle=palette(k/100);c.fillRect(cx-50+k,a.b+26,1,8)}
+  text(c,cx-57,a.b+35,fmt(v0,1),"right");text(c,cx+57,a.b+35,fmt(v1,1)+(phase?"°":" dB"),"left");
+  listen((mx,my)=>{
+   const j=Math.floor((mx-a.l)/dx),r=Math.floor((my-a.t)/dy),i=matrix?r:rows-r-1;
+   if(j<0||j>=cols||i<0||i>=rows)return "";
+   let s=matrix?"RX "+(i+1)+" / TX "+(j+1):"方位 "+D.az[j]+"° 至 "+D.az[j+1]+"°  仰角 "+D.el[i]+"° 至 "+D.el[i+1]+"°";
+   return s+"   "+(values[i][j]==null?"—":fmt(values[i][j],3)+(phase?"°":" dB"))
+  })
+ })
+}
+line("time","CIR  ·  幅度 / dB",D.t,[db20(D.amp)],"时延 / ns",{stem:true,slots:D.slot});
+line("time","PDP  ·  功率 / dB",D.delay,[db(D.pdp)],"时延区间左端 / ns",{stem:true});
+line("freq","CFR  ·  幅度 / dB",D.f,[db20(D.h)],"频偏 / MHz");
+line("freq","CFR  ·  相位 / °",D.f,[D.hp],"频偏 / MHz",{wrap:true,y:[-180,180]});
+if(M.angle_source!=="unavailable"){
+ for(const [name,h] of [["AoA 到达角",D.aoa],["AoD 出发角",D.aod]])heat("angles",name+"  ·  仰角 × 方位角",h.map(db));
+ for(const [label,axis,columns] of [["方位角",D.az,true],["仰角",D.el,false]]){
+  let x=axis.slice(1).map((v,i)=>(axis[i]+v)/2);
+  let ys=[D.aoa,D.aod].map(h=>db(x.map((_,k)=>(columns?h.map(row=>row[k]):h[k]).reduce((a,b)=>a+b,0))));
+  line("angles",label+"功率谱 / dB",x,ys,label+" / °",{legend:["AoA","AoD"],stem:true})
+ }
+}
+heat("spatial","H(0)  ·  幅度 / dB",D.matrix.map(db20),true);
+heat("spatial","H(0)  ·  相位 / °",D.matrix_phase,true,true);
+line("spatial","奇异值 / dB",D.f,D.sv.map(db20),"频偏 / MHz",{legend:D.sv.map((_,i)=>"σ"+(i+1))});
+line("spatial","有效秩",D.f,[D.rank],"频偏 / MHz",{y:[0,Math.min(M.nr,M.nt)]});
+let page=0;
+$("select").add(new Option("全部传播类型","all"));
+for(const k of new Set(D.kind))$("select").add(new Option(kinds[k],String(k)));
+function table(){
+ const filter=$("select").value;
+ const idx=D.t.map((_,i)=>i).filter(i=>filter==="all"||D.kind[i]===+filter),n=idx.length;
+ $("paths").replaceChildren();
+ for(const k of idx.slice(page*60,page*60+60)){
+  const tr=add($("paths"),"tr");
+  const type=D.chain[k].split(">").map(s=>eventName[s]||s).join(" → ");
+  for(const v of [D.slot[k],type,fmt(D.t[k],4),fmt(log(D.p[k])),D.amp[k].toExponential(3),fmt(D.phase[k]),...["aoa_az_deg","aoa_el_deg","aod_az_deg","aod_el_deg"].map(key=>fmt(D.angles[key][k]))])add(tr,"td",v)
+ }
+ $("page").textContent=(n?page*60+1:0)+" – "+Math.min((page+1)*60,n)+" / "+n;
+ $("prev").disabled=page===0;$("next").disabled=(page+1)*60>=n
+}
+$("select").onchange=()=>{page=0;table()};$("prev").onclick=()=>{page--;table()};$("next").onclick=()=>{page++;table()};table();
+let frameId=0;
+window.addEventListener("resize",()=>{cancelAnimationFrame(frameId);frameId=requestAnimationFrame(()=>redraw.forEach(f=>f()))});
+window.onbeforeprint=window.onafterprint=()=>redraw.forEach(f=>f());
+</script></body></html>

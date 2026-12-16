@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "sionna_bridge"
-version = "1.0.1"
+version = "1.3.3"
 name = "Sionna Bridge"
 tagline = "Export radio scenes and trace channels locally or via SSH"
 maintainer = "Blender Sionna Bridge contributors"

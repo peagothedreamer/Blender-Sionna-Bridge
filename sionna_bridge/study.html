@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>实验汇总 · Sionna Bridge</title>
+<style>
+:root{--dark:#102e41;--muted:#52697a;--accent:#00786f;--line:#d5e0e6}
+*{box-sizing:border-box}body{font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;margin:0;background:#f2f6f8;color:var(--dark)}
+header{background:var(--dark);color:white;padding:28px 3vw}header b{color:#80dcd3;font-size:12px;letter-spacing:2px}h1{font-size:clamp(24px,3vw,34px);margin:8px 0 2px}header div,main{max-width:1232px;margin:auto}
+#subtitle{color:#cfdfeb}main{width:min(94vw,1232px);margin:22px auto}
+section,article,.stat{padding:20px;background:white;border-radius:12px;border:1px solid var(--line);min-width:0}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.stat span,small{font-size:13px;color:var(--muted)}.stat strong{display:block;font-size:clamp(16px,2.1vw,26px);font-weight:640;margin-top:3px}
+section{margin-top:16px}h2,h3{margin:0 0 12px;font-size:18px}h3{font-size:16px}
+.controls{display:flex;gap:12px 18px;flex-wrap:wrap;align-items:center;margin:8px 0 16px}
+select,input{max-width:100%;border:1px solid #aec1cd;border-radius:6px;padding:7px;font:inherit;font-size:14px;color:var(--dark);background:#fff}
+input{width:94px}label{max-width:100%;font-size:14px}canvas{display:block;width:100%;height:410px;cursor:crosshair}
+.map{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,27%);gap:22px;align-items:center}
+article{background:#f2f7f9;border:0}article div{overflow-wrap:anywhere}article strong{color:var(--accent);font-size:22px}
+#scale{display:flex;align-items:center;justify-content:center;gap:10px;font-size:13px}
+#scale i{display:inline-block;width:42%;height:12px;border-radius:2px;background:linear-gradient(to right,#1b3055,#236495,#0a999a,#7dc787,#f5d35d,#e2542e)}
+#selection{margin-bottom:12px}#selection p{margin:0 0 10px}hr{border:none;border-bottom:1px solid var(--line);margin:15px 0}
+.swatch{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px}#plot{height:245px}
+.scroll{overflow:auto;max-height:550px}table{text-align:right;font-size:13px;white-space:nowrap;width:100%;border-collapse:collapse}
+th,td{padding:9px 12px;border-bottom:1px solid #dee7eb}th{position:sticky;top:0;background:#eaf1f5}td:first-child,th:first-child{position:sticky;left:0;background:white;z-index:1}
+th:first-child{z-index:2;background:#eaf1f5}tr:hover td{background:#f0faf7}
+.good{color:#00776f}.bad{color:#ad3618;font-weight:600}#plotTip{min-height:27px;color:var(--accent);font-size:14px;overflow-wrap:anywhere}
+footer{margin:16px 0 32px;color:var(--muted);font-size:13px}.note{margin-top:12px;color:var(--muted);font-size:13px}
+@media(max-width:830px){.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.map{grid-template-columns:minmax(0,1fr)}canvas{height:300px}section,article,.stat{padding:13px}}
+</style></head><body>
+<header><div><b>SIONNA BRIDGE &nbsp; / &nbsp; EXPERIMENTS</b><h1 id="title"></h1><div id="subtitle"></div></div></header>
+<main><div class="cards" id="numbers"></div><div id="body"></div><footer id="footer"></footer></main>
+<script type="application/json" id="data">__SRT_DATA__</script>
+<script>
+"use strict";
+const $=key=>document.getElementById(key),D=JSON.parse($("data").textContent),P=D.plan;
+const add=(parent,tag,s,id,cls)=>{const el=document.createElement(tag);if(s!==undefined)el.textContent=s;if(id)el.id=id;if(cls)el.className=cls;parent.append(el);return el};
+const fmt=(v,n=2)=>Number.isFinite(v)?Number(v.toFixed(n)).toString():"—";
+function pick(box,key,label,options){
+ const field=add(box,"label",label+" ");const el=add(field,"select",undefined,key);
+ options.forEach((txt,i)=>el.add(new Option(txt,String(i))));return el
+}
+function cards(rows){
+ $("numbers").replaceChildren();
+ for(const [label,val] of rows){const box=add($("numbers"),"div",undefined,null,"stat");add(box,"span",label);add(box,"strong",val)}
+}
+function context(canvas){
+ const w=canvas.clientWidth,h=canvas.clientHeight,ratio=Math.min(2,window.devicePixelRatio||1);
+ canvas.width=w*ratio;canvas.height=h*ratio;
+ let c=canvas.getContext("2d");c.scale(ratio,ratio);c.font='12px "Segoe UI",sans-serif';c.textAlign="center";
+ return [c,w,h]
+}
+function mouse(canvas,e){
+ const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]
+}
+const ramp=[[27,48,85],[35,100,149],[10,153,154],[125,199,135],[245,211,93],[226,84,46]];
+function color(t){
+ let v=Math.max(0,Math.min(t,.999999))*(ramp.length-1),i=Math.floor(v);
+ return "rgb("+ramp[i].map((a,k)=>Math.round(a+(ramp[i+1][k]-a)*(v-i))).join(",")+")"
+}
+function grid(){
+ const [nx,ny,nz]=P.shape_xyz;
+ $("title").textContent="接收网格与覆盖";
+ $("subtitle").textContent=fmt(D.hz/1e9,6)+" GHz   ·   "+nx+" × "+ny+" × "+nz+" 个探针   ·   "+D.tx.length+" 个发射机   ·   每批最多 "+P.chunk+" 个探针";
+ const section=add($("body"),"section"),tools=add(section,"div",undefined,null,"controls");
+ const tx=pick(tools,"tx","发射机",["逐点最佳",...D.tx]);
+ const layer=pick(tools,"layer","采样高度",D.z.map((z,i)=>"第 "+(i+1)+" 层 · "+fmt(z,4)+" m"));
+ const metric=pick(tools,"metric","指标",["接收功率 / dBm","链路增益 / dB"]);
+ const threshold=add(add(tools,"label","阈值 "),"input",undefined,"threshold");
+ threshold.type="number";threshold.value=-90;threshold.step=1;
+ const map=add(section,"div",undefined,null,"map"),panel=add(map,"div");
+ const canvas=add(panel,"canvas",undefined,"coverage");
+ canvas.setAttribute("aria-label","XY 网格，点击读取探针序号、坐标、链路与功率");
+ const scale=add(panel,"div",undefined,"scale"),lo=add(scale,"span");add(scale,"i");const hi=add(scale,"span");
+ const side=add(map,"article");
+ add(side,"h3","探针读数");const sel=add(side,"div",undefined,"selection");
+ add(side,"hr");add(side,"small","点选色块可查找编号，再到 Blender 的三维信号覆盖面板选中探针链路。");
+ const legend=add(side,"div",undefined,null,"note");
+ for(const [s,code] of [["无有效信号","#77818b"],["候选容量触顶","#dd43b5"]]){
+  const item=add(legend,"div");add(item,"i",undefined,null,"swatch").style.background=code;add(item,"span",s)
+ }
+ add(section,"div","每格对应一个实算探针。图中 +X 朝右、+Y 朝上，单位为米。色标按当前指标和发射机跨高度统一，逐层计算阈值比例。",null,"note");
+ $("footer").textContent="阈值比例的分母包含无信号探针，剔除容量触顶的探针。逐点最佳使用最大值，任一发射机触顶即标记该点。接收功率为各径非相干功率和按端口对平均后加发射功率，未包含干扰和噪声。探针达标比例只代表采样结果。";
+ let column=0,row=0;
+ function render(){
+  const a=+tx.value,z=+layer.value,isGain=+metric.value,unit=isGain?" dB":" dBm",limit=threshold.valueAsNumber;
+  const V=isGain?D.gain_db:D.rx_dbm;
+  let min=Infinity,max=-Infinity,over=0,flagged=0,missing=0;
+  function cell(k,j,i){
+   const data=V[k][j][i],flags=D.saturated[k][j][i];
+   let t=a-1;
+   if(!a)for(let l=0;l<data.length;l++)if(data[l]!=null&&(t<0||data[l]>data[t]))t=l;
+   return {t,v:t>=0?data[t]:null,flag:a?flags[t]:flags.some(Boolean)}
+  }
+  for(let k=0;k<nz;k++)for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
+   const {v,flag}=cell(k,j,i);
+   if(!flag&&v!=null){min=Math.min(min,v);max=Math.max(max,v)}
+   if(k!==z)continue;
+   if(flag)flagged++;else if(v==null)missing++;else if(v>=limit)over++
+  }
+  const eligible=nx*ny-flagged;
+  cards([["本层阈值达标率",eligible&&Number.isFinite(limit)?fmt(over/eligible*100,1)+"%":"无可用比例"],["达标 / 纳入",Number.isFinite(limit)?over+" / "+eligible:"—"],["无有效信号",missing+" 点"],["剔除触顶",flagged+" 点"]]);
+  if(min===Infinity){lo.textContent="无可用信号";hi.textContent="";scale.querySelector("i").hidden=true}
+  else{min=Math.floor(min);max=Math.max(Math.ceil(max),min+1);lo.textContent=min+unit;hi.textContent=max+unit;scale.querySelector("i").hidden=false}
+  const [c,w,h]=context(canvas);
+  const factor=Math.min((w-86)/(nx*P.spacing_m[0]),(h-53)/(ny*P.spacing_m[1]));
+  const dx=P.spacing_m[0]*factor,dy=P.spacing_m[1]*factor,left=55+(w-75-dx*nx)/2,top=12+(h-50-dy*ny)/2;
+  for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
+   const {v,flag}=cell(z,j,i),x=left+i*dx,y=top+(ny-1-j)*dy;
+   const r=flag||v==null?0:(v-min)/(max-min);
+   c.fillStyle=flag?"#dd43b5":v==null?"#77818b":color(r);
+   c.fillRect(x,y,dx>12?dx-1:dx+.25,dy>12?dy-1:dy+.25);
+   if(dx>56&&dy>30){c.fillStyle=r>.52?"#102e41":"white";c.fillText(flag?"触顶":fmt(v,1),x+dx/2,y+dy/2+4)}
+  }
+  c.fillStyle="#455f70";
+  for(let i=0;i<nx;i+=Math.max(1,Math.ceil(48/dx)))c.fillText(fmt(D.x[i],3),left+(i+.5)*dx,top+dy*ny+18);
+  c.textAlign="right";
+  for(let j=0;j<ny;j+=Math.max(1,Math.ceil(22/dy)))c.fillText(fmt(D.y[j],3),left-8,top+(ny-.5-j)*dy+4);
+  const x=left+column*dx,y=top+(ny-1-row)*dy;
+  if(Math.min(dx,dy)>9){c.lineWidth=4;c.strokeStyle="#102e41";c.strokeRect(x+2,y+2,dx-5,dy-5);c.lineWidth=2;c.strokeStyle="white";c.strokeRect(x+3,y+3,dx-7,dy-7)}
+  const {v,t,flag}=cell(z,row,column);
+  sel.replaceChildren();
+  add(sel,"p","探针 #"+((z*ny+row)*nx+column+1)+"   ·   "+(t<0?"无可用 TX":D.tx[t]));
+  add(sel,"strong",v==null?"无信号":fmt(v,3)+unit);
+  if(flag)add(sel,"div","候选容量触顶，已剔除",null,"bad");
+  add(sel,"div","第 "+D.run[z][row][column]+" 批   ·   RX "+D.rx_index[z][row][column]+(t>=0?"   ·   TX "+(t+1):""));
+  add(sel,"div","("+[D.x[column],D.y[row],D.z[z]].map(v=>fmt(v,4)).join(", ")+") m");
+  canvas.onclick=e=>{const [px,py]=mouse(canvas,e),i=Math.floor((px-left)/dx),j=ny-1-Math.floor((py-top)/dy);if(i>=0&&i<nx&&j>=0&&j<ny){column=i;row=j;render()}}
+ }
+ for(const q of [tx,layer,threshold])q.oninput=render;
+ metric.onchange=()=>{threshold.value=+metric.value?-120:-90;render()};
+ window.onresize=render;render()
+}
+function batch(){
+ $("title").textContent="批量扫描与算法对照";
+ const rows=D.runs,checked=rows.filter(r=>r.passed!=null),passed=checked.filter(r=>r.passed).length;
+ const modes={native:"原生",sparse:"稀疏候选",planes:"平面枚举"};
+ $("subtitle").textContent=P.ghz.length+" 个载频   ·   "+P.depth.length+" 档深度   ·   "+P.samples.length+" 档采样   ·   "+P.seed.length+" 个种子   ·   "+D.names.length+" 条链路";
+ cards([["求解次数",rows.length],["逐径及信道通过",checked.length?passed+" / "+checked.length:"未对照"],
+        ["容量触顶",rows.filter(r=>r.saturated).length+" 次"],["算法回退",rows.filter(r=>r.fallback).length+" 次"]]);
+ const panel=add($("body"),"section",undefined,"comparison");
+ add(panel,"h2","逐链路结果");
+ const tools=add(panel,"div",undefined,null,"controls");
+ const link=pick(tools,"link","链路",D.names.map(pair=>pair.join(" → ")));
+ const metric=pick(tools,"metric","纵轴",["链路增益 / dB","首径时延 / ns","路径数"]);
+ const filter=pick(tools,"filter","显示",["所有算法",...P.modes.map(key=>modes[key])]);
+ const plot=add(panel,"canvas",undefined,"plot");
+ plot.setAttribute("aria-label","按实验序号比较当前链路的结果");
+ const tip=add(panel,"div",undefined,"plotTip");
+ add(panel,"div","横轴为实验序号。绿色表示有数据，橙色表示对照未通过或容量触顶。无有效信号的增益和时延留空。",null,"note");
+ const tablebox=add($("body"),"section");
+ add(tablebox,"h2","各组设置与对照");
+ const scroller=add(tablebox,"div",undefined,null,"scroll"),table=add(scroller,"table"),head=add(add(table,"thead"),"tr");
+ for(const col of ["序号","载频 / GHz","深度","采样","种子","请求 → 实际","本链路 dB","路径","原生组","核验","增益差 / dB","首径差 / ns","RMS 差 / ns","NMSE / dB","逐径不符","追踪 / ms"])add(head,"th",col);
+ const body=add(table,"tbody",undefined,"runs");
+ const lim=P.limits;
+ add(tablebox,"div",D.paired?"误差列取各组所有链路的最大值。增益差 ≤ "+fmt(lim.gain_db)+" dB，首径与 RMS 时延差 ≤ "+fmt(lim.delay_ns)+" ns，NMSE ≤ "+fmt(lim.nmse_db)+" dB。按 "+fmt(lim.bandwidth_mhz)+" MHz 带宽的 65 个频点对照，每个交互点容差 1 cm。":"本轮为单算法扫描，未进行同参数原生对照。",null,"note");
+ $("footer").textContent="追踪耗时包含该次运行的编译与预热影响，不适合直接作为稳定加速比。对照结论只适用于本次场景和采样预算，原生求解也可能漏径。完整逐链路数据见 series/links.csv 与各组 comparison.json。";
+ function render(){
+  const t=+link.value,k=+metric.value;
+  const set=rows.filter(r=>!+filter.value||r.requested===P.modes[+filter.value-1]);
+  const vs=set.map(r=>D.links[r.run-1][t][k]);
+  body.replaceChildren();
+  const bad=r=>r.saturated||r.passed===false;
+  const reason={capacity:"容量触顶",channel:"信道",path_set:"逐径",no_reference_signal:"参考无信号",algorithm_fallback:"算法回退"};
+  for(const r of set){
+   const tr=add(body,"tr"),q=D.links[r.run-1][t];
+   const status=r.issues?r.issues.split("|").map(s=>reason[s]||s).join(" · "):r.saturated?"容量触顶":r.passed?"通过":D.paired?"参考":"未对照";
+   const chosen=modes[r.requested]+(r.requested===r.used?"":" → "+modes[r.used]);
+   const vals=[r.run,fmt(r.frequency_hz/1e9,6),r.depth,r.samples,r.seed,chosen,fmt(q[0]),q[2],r.reference||"—",status,
+     fmt(r.max_gain_db,5),fmt(r.max_first_ns,5),fmt(r.max_rms_ns,5),r.max_nmse===0?"−∞":r.max_nmse>0?fmt(10*Math.log10(r.max_nmse)):"—",
+     r.path_mismatches==null?"—":r.path_mismatches,fmt(r.trace_cir_s*1000)];
+   vals.forEach((v,i)=>{let td=add(tr,"td",v);if(i===9)td.className=bad(r)?"bad":r.passed?"good":"";if(i===5&&r.fallback)td.title=r.fallback});
+  }
+  const [c,w,h]=context(plot);
+  const valid=vs.filter(Number.isFinite);
+  c.fillStyle="#425e70";
+  if(!valid.length){c.fillText("无可用数据",w/2,h/2);tip.textContent="";plot.onpointermove=null;return}
+  let lo=Math.min(...valid),hi=Math.max(...valid),gap=Math.max(.5,(hi-lo)*.12);
+  lo-=gap;hi+=gap;
+  const l=65,top=10,b=h-28,dx=(w-l-20)/set.length;
+  for(let i=0;i<=4;i++){
+   c.textAlign="right";const y=b-(b-top)*i/4;c.fillStyle="#425e70";
+   c.fillText(fmt(lo+(hi-lo)*i/4,2),l-8,y+4);c.fillStyle="#dee6eb";c.fillRect(l,y,w-l-12,1)
+  }
+  c.textAlign="center";
+  set.forEach((r,i)=>{
+   const v=vs[i],x=l+dx*(i+.5);
+   c.fillStyle="#425e70";
+   if(i%Math.max(1,Math.ceil(27/dx))===0)c.fillText(r.run,x,b+17);
+   if(v==null)return;
+   const y=b-(v-lo)/(hi-lo)*(b-top),color=bad(r)?"#d4602c":"#087c73";
+   c.fillStyle=color+"40";c.fillRect(x-dx*.26,y,dx*.52,b-y);c.fillStyle=color;
+   c.beginPath();c.arc(x,y,Math.min(5,Math.max(1,dx*.32)),0,2*Math.PI);c.fill()
+  });
+  function show(i){
+   const r=set[i];tip.textContent="第 "+r.run+" 组   ·   "+fmt(r.frequency_hz/1e9,6)+" GHz   ·   深度 "+r.depth+"   ·   "+modes[r.used]+"   ·   "+metric.selectedOptions[0].text+"    "+fmt(vs[i],5)
+  }
+  plot.onpointermove=e=>{const i=Math.floor((mouse(plot,e)[0]-l)/dx);if(i>=0&&i<set.length)show(i)};show(0)
+ }
+ for(const el of [link,metric,filter])el.onchange=render;
+ window.onresize=render;render()
+}
+if(D.kind==="grid")grid();else batch();
+</script></body></html>

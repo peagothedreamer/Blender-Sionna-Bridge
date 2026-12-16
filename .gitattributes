@@ -1,4 +1,2 @@
 * text=auto eol=lf
-*.npz binary
-*.ply binary
 *.zip binary
