@@ -9,7 +9,7 @@ import numpy as np
 KINDS = {0:'直达',1:'镜面反射',2:'漫反射',4:'折射',8:'绕射',16:'混合',32:'未知'}
 EVENTS = {0:'LOS',1:'SPEC',2:'DIFFUSE',4:'REFRACT',8:'DIFFRACT',16:'MIXED',32:'UNKNOWN'}
 ANGLES = ('aod_az_deg','aod_el_deg','aoa_az_deg','aoa_el_deg')
-MODELS = {'reference','panels','planar','coarse','guarded','repaired'}
+MODELS = {'reference','panels','planar','coarse','guarded','repaired','adaptive'}
 MAX_MATRIX_VALUES = 8_000_000
 
 

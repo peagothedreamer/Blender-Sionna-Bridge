@@ -8,7 +8,7 @@ import sys
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
-from . import bands, exporter, solver, lab_ui, stations, link_preview, scene_tools
+from . import bands, exporter, solver, lab_ui, stations, link_preview, scene_tools, budget_ui
 
 # Older benchmark drivers call bridge.demo.node() when preparing their own geometry.
 demo = scene_tools
@@ -35,6 +35,22 @@ class RadioSettings(bpy.types.PropertyGroup):
         ('planes','平面枚举','适用于少量严格平整的反射面。仍用 Sionna 求交与算场，不适用时回退稀疏候选')])
     recenter: BoolProperty(name="以首个 TX 为原点", description="适合远离原点的场景，可能改变浮点误差")
     compare: BoolProperty(name="按信道误差筛选简化模型", description="仿真时对照原始、近共面和较强简化。只导出 XML 不做筛选")
+    simplify_task: EnumProperty(name="简化任务",default='legacy',items=[
+        ('legacy','原有对照 · 65 点','保留原有筛选规则，逐链路检查增益、首径、RMS 时延和 65 点复信道'),
+        ('coverage','覆盖图 · 功率','保护当前所有收发点的有无信号状态和非相干增益'),
+        ('localization','定位 · 到达时延','约束增益、首径与 RMS 时延，不能直接保证定位坐标误差'),
+        ('coherent','复信道 · 全带宽','同时检查功率、时延、65 点和两份 CIR 在整个频带上的积分 NMSE 上界'),
+        ('doppler','微多普勒 · 动画','从当前帧开始采样，逐帧检查复信道，并对整段动态频谱和峰值偏移择优')])
+    require_zero: BoolProperty(name="仅允许几何零误差简化",
+        description="只改变可排除直射和一次镜反影响的物体。仅限不透明场景、最大深度 0 或 1，仍对照实际求解结果")
+    motion_count: IntProperty(name="时间采样点数",default=16,min=4,max=256)
+    motion_rate: IntProperty(name="每帧采样次数",default=1,min=1,max=1024,
+        description="包含子帧，须有可插值的动画。提高采样率能扩大无混叠频率范围")
+    doppler_tol: FloatProperty(name="谱峰偏移上限 (Hz)",default=2.,min=0.,precision=2)
+    budget_expanded: BoolProperty(name="简化误差详情",default=True,options={'SKIP_SAVE'})
+    budget_link: IntProperty(name="链路序号",default=1,min=1,options={'SKIP_SAVE'})
+    budget_model: IntProperty(name="查看候选",default=0,min=0,options={'SKIP_SAVE'},
+        description="0 自动查看已采用或面数最少的候选。序号从 1 开始")
     verify: BoolProperty(name="双档采样验证", description="同时检查净空、直达路径和完整模型的采样稳定性，共求解六次")
     trace_guard: BoolProperty(name="核验候选容量与一次反射", default=False,
         description="限单一地形、深度至少 1、关闭折射、Sionna RT 2.1.0。容量触顶或一次反射不匹配时拒绝简化")
@@ -68,7 +84,11 @@ class RadioSettings(bpy.types.PropertyGroup):
     backend: EnumProperty(name="仿真", default='LOCAL', items=[('LOCAL', '本机 Python', ''), ('SSH', 'SSH 远端', '')])
     python: StringProperty(name="Python", subtype='FILE_PATH', options={'SKIP_SAVE'}, description="留空自动查找系统 Python")
     host: StringProperty(name="SSH 别名", default=os.environ.get('SIONNA_SSH_HOST', ''), options={'SKIP_SAVE'})
+    ssh_client: StringProperty(name="SSH 客户端",subtype='FILE_PATH',options={'SKIP_SAVE'},
+        description="可选。指定受信任的 ssh 可执行文件，同时使用同目录的 scp。留空使用系统默认路径")
     cpu: BoolProperty(name="使用 LLVM CPU")
+    llvm_library: StringProperty(name="LLVM-C.dll",subtype='FILE_PATH',options={'SKIP_SAVE'},
+        description="可选。指定受信任的本机 LLVM 运行库，仅供当前求解子进程加载。留空沿用环境配置")
     gpu: IntProperty(name="GPU 编号", min=0, default=0)
     last: StringProperty(name='最近任务', subtype='DIR_PATH', options={'SKIP_SAVE'})
     status: StringProperty(default='', options={'SKIP_SAVE'})
@@ -111,6 +131,22 @@ def launch(s, root):
     if s.cpu:
         cmd.append('--cpu')
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONHOME', 'PYTHONPATH')}
+    if s.backend=='SSH' and s.ssh_client:
+        ssh = Path(bpy.path.abspath(s.ssh_client)).resolve()
+        scp = ssh.with_name('scp'+ssh.suffix)
+        if ssh.stem.lower()!='ssh' or not ssh.is_file() or not scp.is_file():
+            raise ValueError('请选择 ssh 客户端，且同目录需要有 scp')
+        env['SIONNA_BRIDGE_SSH_DIR'] = str(ssh.parent)
+        if os.name=='nt' and (ssh.parent/'msys-2.0.dll').is_file():
+            env['HOME'] = str(Path.home())
+    if os.name=='nt' and s.backend=='LOCAL' and s.cpu:
+        if s.llvm_library:
+            dll = Path(bpy.path.abspath(s.llvm_library)).resolve()
+            if not dll.is_file() or dll.name.lower()!='llvm-c.dll':
+                raise ValueError('请指定 LLVM-C.dll 文件或留空使用环境配置')
+            env['DRJIT_LIBLLVM_PATH'] = str(dll)
+        if compare:
+            env['OPENBLAS_NUM_THREADS']='1'
     with (root/'solver.log').open('wb') as log:
         return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -126,6 +162,15 @@ def poll_jobs():
         if code is None:
             continue
         _jobs.remove((proc, root))
+        if code:
+            # A scene can be closed or point elsewhere while its worker exits.
+            detail = f"PID {proc.pid} · 0x{code & 0xffffffff:08X}"
+            try:
+                (root/'worker_failed.txt').write_text(detail,encoding='utf8')
+                with (root/'solver.log').open('a',encoding='utf8') as log:
+                    log.write(f"\nWorker failed: {detail}\n")
+            except OSError:
+                pass
         for scene in bpy.data.scenes:
             if scene.srt.last != str(root):
                 continue
@@ -155,7 +200,8 @@ def poll_jobs():
                     name = report['selected']
                     n = report['models'][name]['triangles']
                     label = {'reference':'保留原模型', 'planar':'近共面', 'coarse':'较强简化',
-                             'guarded':'站点与直达保护','repaired':'双向反射修复','panels':'规则平面'}[name]
+                             'guarded':'站点与直达保护','repaired':'双向反射修复','panels':'规则平面',
+                             'adaptive':'逐物体简化'}[name]
                     scene.srt.status = f"{label} · {n} 三角形"
                     if 'capacity' in report['models'][name].get('trace_issues',[]):
                         scene.srt.status = '候选容量触顶 · 信道未通过核验'
@@ -192,14 +238,12 @@ def poll_jobs():
                                 scene.srt.detail = '简化模型核验异常，详见 comparison.json'
                         else:
                             scene.srt.detail = f"双档通过 · 减面 {1-n/original:.1%}"
+                    if 'motion' in report:
+                        scene.srt.detail = f"共 {report['motion']['count']} 个采样 · 预览首帧"
             except Exception:
                 scene.srt.status = "仿真失败，查看 solver.log"
                 if code:
-                    scene.srt.detail = f"PID {proc.pid} · 0x{code & 0xffffffff:08X}"
-                    with (root/'solver.log').open('a',encoding='utf8') as log:
-                        log.write(f"\nWorker failed: {scene.srt.detail}\n")
-                    # A native crash at shutdown may leave partial or unconfirmed results.
-                    (root/'worker_failed.txt').write_text(scene.srt.detail,encoding='utf8')
+                    scene.srt.detail = detail
         for window in bpy.context.window_manager.windows:
             for area in window.screen.areas:
                 if area.type == 'VIEW_3D':
@@ -247,6 +291,8 @@ class SRT_OT_action(bpy.types.Operator):
                     self.report({'INFO'}, status)
                 else:
                     s.last = str(root)
+                    s.budget_link = 1
+                    s.budget_model = 0
                     s.sweep_labels = ''
                     lab_ui.reset_result(context.scene.srt_lab)
                     s.status = status
@@ -302,7 +348,7 @@ class SRT_PT_bridge(bpy.types.Panel):
         if not s.strict:
             box.prop(s, 'fallback')
             box.prop(s, 'thickness')
-        if s.ray_mode!='planes':
+        if s.ray_mode!='planes' and not s.compare:
             box.prop(s, 'simplify')
         box.prop(s, 'recenter')
         box.prop(s, 'ray_mode')
@@ -314,6 +360,8 @@ class SRT_PT_bridge(bpy.types.Panel):
                 box.label(text="单次求解未核验 · 建议先开启对照",icon='INFO')
         box.prop(s, 'compare')
         if s.compare:
+            box.prop(s,'simplify_task')
+            task = s.simplify_task
             if s.ray_mode!='planes':
                 box.prop(s,'panel_merge')
             panel_study = s.panel_merge or s.ray_mode=='planes'
@@ -327,8 +375,19 @@ class SRT_PT_bridge(bpy.types.Panel):
                     box.prop(s,'terrain',text="请清空保护地形")
             else:
                 box.prop(s,'verify')
+            automatic = task in ('coverage','localization','coherent') and not panel_study and not (s.verify and s.terrain)
+            choices = 3
+            if automatic:
+                box.prop(s,'require_zero')
+                choices = 2 if s.require_zero else 4
+                if s.require_zero and (s.depth>1 or s.refraction):
+                    box.label(text='请关闭折射并设深度 ≤ 1',icon='ERROR')
+                elif s.depth>1 or s.refraction:
+                    box.label(text='逐物体保护 · 以求解对照为准')
+                else:
+                    box.label(text='逐物体检查直射与一次镜反')
             if s.verify and not panel_study:
-                box.label(text=f"每源 {s.samples} 和 {s.samples//2} · 共 6 次",icon='INFO')
+                box.label(text=f"每源 {s.samples} 和 {s.samples//2} · 每组 {choices*2} 次",icon='INFO')
                 box.prop(s,'clearance_tol')
                 box.prop(s,'terrain')
                 if s.terrain:
@@ -345,9 +404,32 @@ class SRT_PT_bridge(bpy.types.Panel):
                 else:
                     box.label(text="未选地形 · 对照两档角度简化")
             elif not panel_study:
-                box.label(text="仅仿真时对照三个模型", icon='INFO')
-            for key in ('gain_tol', 'delay_tol', 'nmse_tol', 'bandwidth'):
-                box.prop(s, key)
+                box.label(text=f"每组对照 {choices} 个模型", icon='INFO')
+            box.prop(s,'gain_tol')
+            if task=='coverage':
+                box.label(text='保留各 RX 的阈值判定')
+                box.prop(context.scene.srt_lab,'metric')
+                box.prop(context.scene.srt_lab,'threshold')
+            if task!='coverage':
+                box.prop(s,'delay_tol')
+            if task=='localization':
+                box.label(text=f"单程首径距离差 ≤ {s.delay_tol*.299792458:.4g} m")
+                box.label(text='不代表定位坐标误差',icon='INFO')
+            if task not in ('coverage','localization'):
+                box.prop(s,'nmse_tol')
+            box.prop(s,'bandwidth')
+            if task!='legacy':
+                box.label(text='全频带误差界仅针对已求得的 CIR')
+            if task=='doppler':
+                if panel_study or s.multi_band or (s.verify and s.terrain):
+                    box.label(text='请关闭扫频、平面及地形保护',icon='ERROR')
+                box.prop(s,'motion_count')
+                box.prop(s,'motion_rate')
+                box.prop(s,'doppler_tol')
+                fps = context.scene.render.fps / context.scene.render.fps_base * s.motion_rate
+                box.label(text=f"±{fps/2:.2f} Hz · 分辨率 {fps/s.motion_count:.3g} Hz")
+                box.label(text=f"从当前帧采样 · 共 {s.motion_count*3*(2 if s.verify else 1)} 次求解")
+                box.label(text="超出采样范围会混叠",icon='INFO')
         box = col.box()
         box.prop(s, 'ghz')
         box.prop(s, 'multi_band')
@@ -375,15 +457,17 @@ class SRT_PT_bridge(bpy.types.Panel):
         if s.backend == 'SSH':
             col.label(text="将上传几何、材质和站点配置", icon='INFO')
             col.prop(s, 'host')
+            col.prop(s, 'ssh_client')
             if not s.cpu:
                 col.prop(s, 'gpu')
         else:
             col.prop(s, 'python')
         col.prop(s, 'cpu')
-        if (os.name=='nt' and s.backend=='LOCAL' and s.cpu and s.compare
-                and (s.verify or s.panel_merge or s.ray_mode=='planes')):
-            col.label(text="Windows LLVM 双档求解有崩溃风险",icon='ERROR')
-            col.label(text="建议导出对照输入或使用 SSH")
+        if os.name=='nt' and s.backend=='LOCAL' and s.cpu:
+            col.prop(s,'llvm_library')
+            if s.compare:
+                col.label(text="Windows LLVM 对照使用单线程")
+                col.label(text="异常退出时结果不可用",icon='INFO')
         controls = col.column()
         controls.enabled = not _jobs
         row = controls.row(align=True)
@@ -407,6 +491,7 @@ class SRT_PT_bridge(bpy.types.Panel):
                         button(col,'RAYS',"显示该频点最强路径",'CURVE_DATA')
                 elif (Path(s.last)/'result.json').is_file():
                     button(col, 'RAYS', "显示最强路径", 'CURVE_DATA')
+                budget_ui.draw(col,s,Path(s.last))
 
 
 CLASSES = (RadioSettings, SRT_OT_action, SRT_PT_bridge)

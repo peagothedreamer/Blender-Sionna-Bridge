@@ -6,7 +6,7 @@ import re
 
 
 MODELS = {'reference':'原模型','planar':'近共面','coarse':'较强简化','guarded':'保护地形',
-          'repaired':'反射修复','panels':'规则平面','input':'输入模型'}
+          'repaired':'反射修复','panels':'规则平面','input':'输入模型','adaptive':'逐物体简化'}
 
 
 def carriers(first,additional):

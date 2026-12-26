@@ -3,6 +3,49 @@
 import numpy as np
 
 
+def receivers(config, report, marker_m):
+    """Map one finished run's actual RX positions, without filling between them."""
+    tx, rx = [[p for p in config['nodes'] if p['role']==role] for role in ('TX','RX')]
+    n, m = len(rx), len(tx)
+    if (not n or not m or len(report['links'])!=n*m or
+            len({p['label'] for p in tx+rx})!=n+m):
+        raise ValueError('站点或覆盖链路不完整')
+    xyz = np.asarray([p['position'] for p in rx],float) + config['origin_m']
+    dbm = np.asarray([p['dbm'] for p in tx],float)
+    if (xyz.shape!=(n,3) or not np.isfinite(xyz).all() or not np.isfinite(dbm).all()
+            or not 0 < marker_m < np.inf):
+        raise ValueError('站点位置、功率或标记尺寸无效')
+    gains = np.full((1,1,n,m),np.nan)
+    for k, link in enumerate(report['links']):
+        j,i = divmod(k,m)
+        if (link['rx'],link['tx'])!=(rx[j]['label'],tx[i]['label']):
+            raise ValueError('覆盖链路顺序与任务不符')
+        if link['gain_db'] is not None:
+            if not np.isfinite(link['gain_db']):
+                raise ValueError('链路增益无效')
+            gains[0,0,j,i] = link['gain_db']
+    flags = np.zeros_like(gains,bool)
+    audit = report.get('candidates')
+    if audit is not None:
+        counts = np.asarray(audit['counts'])
+        cap = audit['cap']
+        if (counts.shape!=(m,) or counts.dtype.kind not in 'iu' or np.any(counts<0)
+                or not isinstance(cap,int) or cap<1):
+            raise ValueError('候选容量记录无效')
+        flags[:] = counts >= cap
+        if audit.get('saturated',False) and not flags.any():
+            raise ValueError('候选容量记录不一致')
+    elif config.get('audit_paths'):
+        raise ValueError('缺少候选容量记录')
+    # Comparison may flag another sample budget even when this run was not full.
+    if 'capacity' in report.get('dual_trace_issues',[]) and not flags.any():
+        flags[:] = True
+    return dict(xyz_m=xyz[None,None],tx=[p['label'] for p in tx],
+                rx=[p['label'] for p in rx],gain_db=gains,rx_dbm=gains+dbm,
+                valid=np.isfinite(gains),saturated=flags,spacing_m=np.full(3,marker_m),
+                run=np.ones((1,1,n),int),rx_index=np.arange(1,n+1).reshape(1,1,n))
+
+
 def select(data,metric='rx_dbm',tx=0,layer=0):
     """Index zero means best TX (max, not sum) or all Z layers."""
     if metric not in ('rx_dbm','gain_db'):

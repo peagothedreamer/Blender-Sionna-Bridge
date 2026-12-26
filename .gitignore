@@ -1,13 +1,10 @@
-# Keep the public tree limited to the extension and its installation files.
+# Publish installer ZIPs as GitHub Release assets. Keep local builds and simulation results out of Git.
 /*
 !/.gitignore
 !/.gitattributes
 !/LICENSE
 !/README.md
 !/requirements.txt
-!/dist/
-/dist/*
-!/dist/sionna_bridge-1.3.3.zip
 !/sionna_bridge/
 /sionna_bridge/*
 !/sionna_bridge/*.py

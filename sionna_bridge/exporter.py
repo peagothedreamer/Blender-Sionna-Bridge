@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bake the evaluated view layer into metre-space radio meshes."""
 import json
+import hashlib
 import shutil
 import tempfile
 import time
@@ -105,6 +106,42 @@ def bake(mesh, world, angle, stats):
 
 
 def export(context, *, compare=False, plan=None):
+    s = context.scene.srt
+    if not compare or s.simplify_task != 'doppler':
+        return _export(context,compare=compare,plan=plan)
+    if plan is not None or s.multi_band or s.ray_mode=='planes' or s.panel_merge or (s.verify and s.terrain):
+        raise ValueError('微多普勒需要单载频、普通角度简化和动画场景。请关闭扫频、规则平面与地形保护')
+    scene = context.scene
+    frame,sub = scene.frame_current,scene.frame_subframe
+    count,rate = s.motion_count,s.motion_rate
+    start = frame+sub
+    dt = scene.render.fps_base / (scene.render.fps * rate)
+    if start+(count-1)/rate > scene.frame_end + 1.e-6:
+        raise ValueError('动画剩余帧数不足，请前移时间轴或提高每帧采样次数')
+    root = None
+    try:
+        root = _export(context,compare=True)
+        frames = root/'frames'
+        frames.mkdir()
+        for i in range(1,count):
+            at = start+i/rate
+            base = int(np.floor(at))
+            scene.frame_set(base,subframe=at-base)
+            _export(context,compare=True,destination=frames/f'{i:04d}')
+        path = root/'study.json'
+        spec = json.loads(path.read_text(encoding='utf8'))
+        spec['motion'] = dict(count=count,dt_s=dt,start=start,per_frame=rate)
+        path.write_text(json.dumps(spec,indent=2,allow_nan=False),encoding='utf8')
+        return root
+    except Exception:
+        if root is not None:
+            shutil.rmtree(root)
+        raise
+    finally:
+        scene.frame_set(frame,subframe=sub)
+
+
+def _export(context, *, compare=False, plan=None, destination=None):
     start = time.perf_counter()
     settings = context.scene.srt
     if context.mode != 'OBJECT':
@@ -121,13 +158,20 @@ def export(context, *, compare=False, plan=None):
         raise ValueError("请先保存 .blend 或选择绝对输出路径")
     base = Path(bpy.path.abspath(settings.directory)).resolve()
     base.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix='rt_', dir=base))
+    root = destination or Path(tempfile.mkdtemp(prefix='rt_', dir=base))
+    if destination is not None:
+        root.mkdir()
     try:
         if compare:
             from . import geometry, panels
             panel_study = settings.panel_merge or settings.ray_mode == 'planes'
             verify = settings.verify or panel_study
             terrain = settings.terrain if verify else None
+            task = settings.simplify_task
+            adaptive = task in ('coverage','localization','coherent') and not terrain and not panel_study
+            strict = adaptive and settings.require_zero
+            if strict and (settings.refraction or settings.depth>1):
+                raise ValueError('几何零误差模式要求最大深度 0 或 1，并关闭折射')
             if terrain and panel_study:
                 raise ValueError("规则平面对照与高度场保护不能同时使用，请清空保护地形或改用稀疏候选")
             if verify and settings.samples<2:
@@ -137,16 +181,46 @@ def export(context, *, compare=False, plan=None):
                 levels = {'reference': 0.}
             elif panel_study:
                 levels = {'reference': 0., 'panels': 0.}
+            elif strict:
+                levels = {'reference': 0.}
             configs = {}
+            fingerprints = [] if adaptive else None
             for name, angle in levels.items():
                 folder = root / name
                 folder.mkdir()
                 configs[name] = _write(context, folder, time.perf_counter(), angle,
                     deterministic=True,terrain=terrain, panel_merge=(name=='panels'),
-                    audit=panel_study, baseline=(panel_study and name=='reference'))
+                    audit=panel_study or task!='legacy', baseline=(panel_study and name=='reference'),
+                    fingerprints=fingerprints if name=='reference' else None)
             limits = dict(gain_db=settings.gain_tol, delay_ns=settings.delay_tol,
                           nmse_db=settings.nmse_tol, bandwidth_mhz=settings.bandwidth,
                           tones=65)
+            if task != 'legacy':
+                limits['task'] = task
+            if task=='coverage':
+                # Freeze the displayed map threshold as a per-TX gain cutoff.
+                limits['coverage'] = dict(metric=lab.metric, threshold=lab.threshold,
+                    gain_thresholds={n['label']:lab.threshold-(n['dbm'] if lab.metric=='rx_dbm' else 0.)
+                                     for n in configs['reference']['nodes'] if n['role']=='TX'})
+            if task=='doppler':
+                limits['doppler_hz'] = settings.doppler_tol
+            if adaptive:
+                from . import path_guard
+                from .accuracy import model_fingerprint
+                ref = configs['reference']
+                meshes = (geometry.read_mesh(root/'reference'/'meshes'/m['file']) for m in ref['materials'])
+                guard = path_guard.prepare(meshes,ref['nodes'])
+                folder = root/'adaptive'
+                folder.mkdir()
+                details = []
+                cfg = _write(context,folder,time.perf_counter(),.12,deterministic=True,audit=True,
+                             adaptive=(guard,fingerprints,details))
+                configs['adaptive'] = cfg
+                supported = not settings.refraction and settings.depth<=1
+                limits['adaptive'] = dict(objects=details,require_zero=strict,certified=supported,
+                    scope='opaque_los_single_specular', path_set_unchanged=supported,
+                    peak_abs=0. if supported else None,
+                    fingerprints={k:model_fingerprint(root/k,configs[k]) for k in ('reference','adaptive')})
             if verify:
                 if terrain:
                     if settings.trace_guard and (len(configs['reference']['materials'])!=1
@@ -193,7 +267,7 @@ def export(context, *, compare=False, plan=None):
 
 
 def _write(context, root, start, angle, deterministic=False,terrain=None, *,
-           panel_merge=False, audit=False, baseline=False,plan=None):
+           panel_merge=False, audit=False, baseline=False,plan=None,fingerprints=None,adaptive=None):
     s = context.scene.srt
     unit = context.scene.unit_settings.scale_length
     context.view_layer.update()
@@ -244,7 +318,33 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
         world[:3, 3] -= origin
         mesh = obj.to_mesh()
         try:
-            xyz, tri, slots = bake(mesh, world, angle, stats)
+            xyz, tri, slots = bake(mesh, world, 0. if adaptive else angle, stats)
+            media = {int(i):radio(obj.material_slots[int(i)].material
+                                if i<len(obj.material_slots) else None,s) for i in np.unique(slots)}
+            if fingerprints is not None or adaptive:
+                digest = hashlib.sha256()
+                for data in (xyz,tri,slots):
+                    digest.update(np.ascontiguousarray(data))
+                identity = (obj.name,digest.digest(),media)
+                if fingerprints is not None:
+                    fingerprints.append(identity)
+                else:
+                    guard,expected,rows = adaptive
+                    if len(rows)>=len(expected) or expected[len(rows)]!=identity:
+                        raise ValueError('导出期间场景发生变化，请冻结几何后重试')
+                    alt,faces,indices = bake(mesh,world,angle,dict(input_triangles=0,degenerate=0))
+                    row = dict(object=obj.name,original=len(tri),selected=len(tri),angle_rad=0.)
+                    if 0<len(faces)<len(tri) and set(indices)==set(slots):
+                        test = guard.check(xyz,tri,alt,faces)
+                        row['affected_count'] = len(test['affected'])
+                        test['affected'] = test['affected'][:16]
+                        row.update(test)
+                        if test['safe']:
+                            xyz,tri,slots = alt,faces,indices
+                            row.update(selected=len(tri),angle_rad=angle)
+                    else:
+                        row['reason'] = 'no_reduction_or_material_change'
+                    rows.append(row)
             if panel_merge:
                 t0 = time.perf_counter()
                 before = len(tri)
@@ -258,8 +358,7 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
                 terrain_index = len(batches)
             stats['mesh_instances'] += 1
             for i in np.unique(slots):
-                mat = obj.material_slots[int(i)].material if i < len(obj.material_slots) else None
-                kind, thickness, fallback = radio(mat, s)
+                kind, thickness, fallback = media[int(i)]
                 if (plan is None or grid) and s.ghz > MAX_GHZ.get(kind, 100):
                     raise ValueError(f"{kind} 不支持当前载频，最高 {MAX_GHZ[kind]} GHz")
                 key = (kind, thickness, is_ground)
@@ -271,6 +370,8 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
                     stats['fallback_triangles'] += len(faces)
         finally:
             obj.to_mesh_clear()
+    if adaptive and len(adaptive[1])!=len(adaptive[2]):
+        raise ValueError('导出期间场景物体数发生变化')
     if not batches:
         raise ValueError("没有可导出的有效网格")
     scene = ET.Element('scene', version='2.1.0')
@@ -286,6 +387,8 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
                   deterministic=deterministic, solver=dict(max_depth=s.depth, samples_per_src=s.samples,
                   max_num_paths_per_src=s.cap, seed=s.seed, refraction=s.refraction))
     config['record_paths'] = True
+    if adaptive:
+        config['adaptive_objects'] = adaptive[2]
     lab = getattr(context.scene,'srt_lab',None)
     if lab and lab.arrays:
         from .array_model import settings,ports

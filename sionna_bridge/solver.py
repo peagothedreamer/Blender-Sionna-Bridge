@@ -342,6 +342,10 @@ def solve(root, cpu=False, *, merge=False, samples=None, mirrors=None, resident=
 
 def levels(root):
     settings = json.loads((root/'study.json').read_text(encoding='utf8'))
+    if 'adaptive' in settings:
+        if settings['adaptive']['require_zero']:
+            return ('reference','adaptive')
+        return ('reference','planar','coarse','adaptive')
     if settings.get('validation',{}).get('mode')=='terrain':
         return ('reference','guarded','repaired')
     if settings.get('validation',{}).get('mode')=='panels':
@@ -379,6 +383,8 @@ def check_sweep_mode(cfg):
 
 
 def validate_sweep(root, frequencies, compare, fast_sweep=False):
+    if compare and 'motion' in json.loads((root/'study.json').read_text(encoding='utf8')):
+        raise ValueError('Micro-Doppler requires one fixed carrier')
     if (root/'sweep').exists():
         raise ValueError('A sweep already exists. Use a fresh export or copy.')
     folders = [root/k for k in levels(root)] if compare else [root]
@@ -479,14 +485,117 @@ def sweep(root, frequencies, cpu=False, compare=False, fast_sweep=False):
     return summary
 
 
+def _motion_inputs(root, study):
+    motion = study['motion']
+    n = motion['count']
+    if (study.get('task')!='doppler' or type(n)!=int or not 4<=n<=256
+            or not 0 < motion['dt_s'] < math.inf or study.get('adaptive')
+            or study.get('validation',{}).get('mode','angle')!='angle'):
+        raise ValueError('Invalid slow-time comparison settings')
+    names = levels(root)
+    folders = [root]+[root/'frames'/f'{i:04d}' for i in range(1,n)]
+    def config(path):
+        return json.loads(path.read_text(encoding='utf8'))
+    def radios(frame):
+        cfg = config(frame/'reference'/'job.json')
+        return (cfg['frequency_hz'],cfg['solver'],cfg.get('arrays'),cfg['tx_ant'],cfg['rx_ant'],
+                cfg.get('ray_mode','native'),[(a['role'],a['label'],a['dbm']) for a in cfg['nodes']])
+    first = radios(root)
+    for frame in folders[1:]:
+        spec = config(frame/'study.json')
+        keys = ('task','gain_db','delay_ns','nmse_db','bandwidth_mhz','tones','doppler_hz')
+        if (any(study[k]!=spec[k] for k in keys) or names!=levels(frame)
+                or radios(frame)!=first or ('validation' in spec)!=('validation' in study)
+                or spec.get('validation',{}).get('mode','angle')!='angle'):
+            raise ValueError('Animation changed radios, budgets, solver settings or device labels')
+    return folders
+
+
+def compare_study(root, cpu):
+    study = json.loads((root/'study.json').read_text(encoding='utf8'))
+    if 'motion' not in study:
+        if study.get('task')=='doppler':
+            raise ValueError('Use the complete animation export, not an individual frame')
+        study_runner(root,cpu)()
+        return
+    import numpy as np
+    compare_motion = runpy.run_path(str(Path(__file__).with_name('motion.py')))['compare_motion']
+    frames = _motion_inputs(root,study)
+    out = root/'evaluation'
+    names = levels(root)
+    reports = []
+    for i,frame in enumerate(frames):
+        print('Animation sample',i+1,'/',len(frames),flush=True)
+        study_runner(frame,cpu)()
+        folder = frame/'evaluation'
+        reports.append(json.loads((folder/'comparison.json').read_text(encoding='utf8')))
+        if i:
+            target = out/'frames'/f'{i:04d}'
+            target.parent.mkdir(exist_ok=True)
+            folder.rename(target)
+    first = reports[0]
+    first['motion'] = study['motion']
+    limits = first['limits']
+    def series(name):
+        rows = []
+        for i in range(len(frames)):
+            path = out/'frames'/f'{i:04d}' if i else out
+            with np.load(path/(name+'_cir.npz'),allow_pickle=False) as z:
+                rows.append({k:z[k] for k in ('tx','rx','tau_s','valid','a')})
+        return rows
+    reference = series('reference')
+    dt = study['motion']['dt_s']
+    if 'validation' in first:
+        low = series('reference_half')
+        first['motion_reference_check'] = compare_motion(reference,low,limits,dt)
+        first['validation']['reference_ok'] = (first['motion_reference_check']['passed'] and all(
+            item['validation']['reference_check']['passed'] and not item['models']['reference'].get('trace_issues')
+            for item in reports))
+    for name in names:
+        model = first['models'][name]
+        parts = [r['models'][name] for r in reports]
+        model['clip_triangles'] = sum(p['triangles'] for p in parts)
+        if name=='reference':
+            model['trace_issues'] = sorted({x for p in parts for x in p.get('trace_issues',[])})
+            continue
+        model['failed_samples'] = [i+1 for i,p in enumerate(parts) if not p['passed']]
+        motion = compare_motion(reference,series(name),limits,dt)
+        model['motion'] = motion
+        model['passed'] = not model['failed_samples'] and motion['passed']
+        if 'validation' in first:
+            secondary = model['motion_secondary'] = compare_motion(low,series(name+'_half'),limits,dt)
+            if not first['validation']['reference_ok'] or not secondary['passed']:
+                model.setdefault('rejected_by',[]).append('doppler_secondary')
+                model['passed'] = False
+        if not motion['passed']:
+            model.setdefault('rejected_by',[]).append('doppler')
+        if model['failed_samples']:
+            model.setdefault('rejected_by',[]).append('frame')
+    first['selected'] = min((k for k in names if k=='reference' or first['models'][k]['passed']),
+                            key=lambda k:first['models'][k]['clip_triangles'])
+    (out/'comparison.json').write_text(json.dumps(first,indent=2,allow_nan=False,
+                                                  ensure_ascii=False),encoding='utf8')
+
+
 def remote(root, host, gpu, cpu=False, compare=False, frequencies=None, fast_sweep=False,
            experiment=False):
     if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.@-]*', host):
         raise ValueError("Use an SSH host alias")
     job = 'blender-sionna-bridge/jobs/' + uuid.uuid4().hex
-    flags = ['-oBatchMode=yes', '-oConnectTimeout=15']
-    def execute(*args):
-        subprocess.run(args, check=True, timeout=3600)
+    flags = ['-oBatchMode=yes','-oConnectTimeout=35','-oServerAliveInterval=30','-oServerAliveCountMax=6']
+    directory = os.environ.get('SIONNA_BRIDGE_SSH_DIR')
+    msys = bool(os.name=='nt' and directory and (Path(directory)/'msys-2.0.dll').is_file())
+    def local_path(path):
+        # Git for Windows scp interprets a drive colon as a remote hostname.
+        if msys and path.drive.endswith(':'):
+            return '/'+path.drive[0].lower()+path.as_posix()[2:]
+        return str(path)
+    def execute(tool,*args):
+        exe = str(Path(directory)/(tool+('.exe' if os.name=='nt' else ''))) if directory else tool
+        if tool=='scp' and directory:
+            ssh = Path(directory)/('ssh.exe' if os.name=='nt' else 'ssh')
+            args = ('-S',local_path(ssh),*args)
+        subprocess.run([exe,*args], check=True, timeout=3600)
     execute('ssh', *flags, host, 'mkdir -p ' + job)
     script = Path(__file__).resolve()
     inputs = [root/'scene.xml', root/'job.json', root/'meshes']
@@ -494,14 +603,30 @@ def remote(root, host, gpu, cpu=False, compare=False, frequencies=None, fast_swe
         inputs.extend((root/'plan.json',script.with_name('experiments.py'),
                        script.with_name('accuracy.py')))
     if compare:
-        inputs = [script.with_name('accuracy.py'),script.with_name('terrain.py'),root/'study.json']
+        inputs = [script.with_name('accuracy.py'),script.with_name('terrain.py'),
+                  script.with_name('channel_bounds.py'),root/'study.json']
+        study = json.loads((root/'study.json').read_text(encoding='utf8'))
+        if 'motion' in study:
+            frames = _motion_inputs(root,study)[1:]
+            parent = root/'frames'
+            if (parent.is_symlink() or set(parent.iterdir())!=set(frames)
+                    or any(f.is_symlink() or {p.name for p in f.iterdir()}!={'study.json',*levels(root)}
+                           for f in frames)):
+                raise ValueError('Use a fresh animation export')
+            for f in frames:
+                for name in levels(root):
+                    if {p.name for p in (f/name).iterdir()}!={'job.json','scene.xml','meshes'}:
+                        raise ValueError('Unexpected files in animation export')
+            if any(p.is_symlink() for p in parent.rglob('*')):
+                raise ValueError('Unexpected animation symlink')
+            inputs.extend((script.with_name('motion.py'),parent))
         for name in levels(root):
             folder = root/name
             if folder.is_symlink() or {p.name for p in folder.iterdir()} != {'job.json', 'scene.xml', 'meshes'}:
                 raise ValueError('Use a fresh comparison export')
             inputs.append(folder)
     inputs.extend((script.with_name('fast_rt.py'),script.with_name('panels.py')))
-    execute('scp', *flags, '-r', str(script), *map(str, inputs), host+':'+job+'/')
+    execute('scp', *flags, '-r', local_path(script), *map(local_path,inputs), host+':'+job+'/')
     print("Remote job", job, flush=True)
     rel = job.split('/', 1)[1]
     execute('ssh', *flags, host,
@@ -514,16 +639,16 @@ def remote(root, host, gpu, cpu=False, compare=False, frequencies=None, fast_swe
             + (' --frequencies-ghz '+' '.join(str(float(f)) for f in frequencies)
                if frequencies else ''))
     if experiment:
-        execute('scp', *flags, '-r', host+':'+job+'/series', str(root))
+        execute('scp', *flags, '-r', host+':'+job+'/series', local_path(root))
         return
     if frequencies:
-        execute('scp', *flags, '-r', host+':'+job+'/sweep', str(root))
+        execute('scp', *flags, '-r', host+':'+job+'/sweep', local_path(root))
         return
     if compare:
-        execute('scp', *flags, '-r', host+':'+job+'/evaluation', str(root))
+        execute('scp', *flags, '-r', host+':'+job+'/evaluation', local_path(root))
         return
     for name in ('cir.npz', 'result.json'):
-        execute('scp', *flags, host+':'+job+'/'+name, str(root/name))
+        execute('scp', *flags, host+':'+job+'/'+name, local_path(root/name))
 
 
 if __name__ == '__main__':
@@ -552,6 +677,17 @@ if __name__ == '__main__':
         parser.error('--fast-sweep requires CUDA and at least two carriers')
     if args.frequencies_ghz:
         validate_sweep(root,args.frequencies_ghz,args.compare,args.fast_sweep)
+    windows_cpu = (os.name=='nt' and not args.ssh and args.cpu and args.compare)
+    if windows_cpu:
+        # Scope the LLVM lifetime and thread policy to this standalone worker.
+        # The parent still treats any abnormal process exit as a failed job.
+        import ctypes
+        import gc
+        runtime = os.environ.get('DRJIT_LIBLLVM_PATH')
+        if runtime and Path(runtime).is_absolute() and Path(runtime).is_file():
+            llvm_library = ctypes.WinDLL(runtime)
+        import drjit as dr
+        dr.set_thread_count(1)
     if args.ssh:
         remote(root,args.ssh,args.gpu,args.cpu,args.compare,args.frequencies_ghz,args.fast_sweep,
                args.experiment)
@@ -562,8 +698,13 @@ if __name__ == '__main__':
         sweep(root,args.frequencies_ghz,args.cpu,args.compare,args.fast_sweep)
     elif args.compare:
         # Blender launches this worker with isolated Python (-I).
-        study_runner(root,args.cpu)()
+        compare_study(root,args.cpu)
     else:
         solve(root, args.cpu)
     if args.compare and not args.frequencies_ghz:
         finalize(root)
+    if windows_cpu:
+        dr.sync_thread()
+        gc.collect()
+        dr.flush_malloc_cache()
+        dr.flush_kernel_cache()
