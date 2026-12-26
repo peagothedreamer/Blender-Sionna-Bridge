@@ -2,11 +2,11 @@
 
 Blender 无线信道仿真插件。将场景、收发站和材料参数导出为 Sionna RT 可以读取的 XML、PLY 和 JSON，在独立的本机或远端进程中求解。
 
-**[1.5.0 安装包](dist/sionna_bridge-1.5.0.zip)** · [1.4.0](dist/sionna_bridge-1.4.0.zip) · [1.3.3](dist/sionna_bridge-1.3.3.zip)
+**[下载 Sionna Bridge 1.5.0 安装包](https://github.com/peagothedreamer/Blender-Sionna-Bridge/releases/download/v1.5.0/sionna_bridge-1.5.0.zip)** · [发布说明](https://github.com/peagothedreamer/Blender-Sionna-Bridge/releases/latest)
 
 ## 安装
 
-1. 下载 [插件 ZIP](dist/sionna_bridge-1.5.0.zip)，保持压缩格式。在 Blender 偏好设置中选择“从磁盘安装”，选中此 ZIP 并启用插件。最低版本为 Blender 4.3，已在 Blender 5.2.2 LTS 验证安装包。
+1. 下载上方安装包，保持 ZIP 压缩格式。在 Blender 偏好设置中选择“从磁盘安装”，选中该 ZIP 并启用插件。最低版本为 Blender 4.3，已在 Blender 5.2.2 LTS 验证安装包。
 2. 在三维视图中按 **N → Sionna**，添加 TX、RX，或为已有对象指定用途。配置电磁材料和厚度，检查场景单位并选择可写的输出目录。
 3. 点击“场景检查”。仅检查或导出网格无需安装 Sionna RT。运行仿真需要下方的独立 Python 环境。
 
