@@ -12,18 +12,15 @@ import bmesh
 import bpy
 import numpy as np
 from .solver import MAX_GHZ
-from . import mesh_cache, zijingang
-
-MATERIALS = ("concrete", "brick", "glass", "metal", "wood", "plasterboard",
-             "ceiling_board", "chipboard", "plywood", "marble", "asphalt_concrete",
-             "very_dry_ground", "medium_dry_ground", "wet_ground")
+from . import material_mapping, mesh_cache
+from .material_mapping import MATERIALS
 
 
-def radio(mat, settings, object_name=''):
+def radio(mat, settings, object_name='', profile=None):
     if mat and mat.srt_type != 'AUTO':
         return mat.srt_type, round(mat.srt_thickness, 6), False
-    if settings.zijingang:
-        kind = zijingang.resolve(mat.name if mat else '', object_name)
+    if profile is not None:
+        kind = profile.resolve(mat.name if mat else '', object_name)
         if kind:
             return kind, round(mat.srt_thickness if mat else settings.thickness, 6), False
     name = mat.name.lower().split('.')[0].replace('itu_', '').replace('itu-', '') if mat else ''
@@ -125,10 +122,23 @@ def bake(mesh, world, angle, stats):
     return xyz, tri[ok], slot[ok]
 
 
+def _load_mapping(path):
+    if not path:
+        return None
+    if path.startswith('//') and not bpy.data.filepath:
+        raise ValueError("请先保存 .blend 或使用材质映射文件的绝对路径")
+    filename = Path(bpy.path.abspath(path))
+    if not filename.is_absolute():
+        raise ValueError("材质映射文件请使用绝对路径或以 // 开头的工程相对路径")
+    return material_mapping.load(filename)
+
+
 def export(context, *, compare=False, plan=None):
     s = context.scene.srt
+    # Pin one validated snapshot across all candidates and animation frames.
+    profile = _load_mapping(s.material_mapping)
     if not compare or s.simplify_task != 'doppler':
-        return _export(context,compare=compare,plan=plan)
+        return _export(context,compare=compare,plan=plan, profile=profile)
     if plan is not None or s.multi_band or s.ray_mode=='planes' or s.panel_merge or (s.verify and s.terrain):
         raise ValueError('微多普勒需要单载频、普通角度简化和动画场景。请关闭扫频、规则平面与地形保护')
     scene = context.scene
@@ -140,14 +150,14 @@ def export(context, *, compare=False, plan=None):
         raise ValueError('动画剩余帧数不足，请前移时间轴或提高每帧采样次数')
     root = None
     try:
-        root = _export(context,compare=True)
+        root = _export(context,compare=True, profile=profile)
         frames = root/'frames'
         frames.mkdir()
         for i in range(1,count):
             at = start+i/rate
             base = int(np.floor(at))
             scene.frame_set(base,subframe=at-base)
-            _export(context,compare=True,destination=frames/f'{i:04d}')
+            _export(context,compare=True,destination=frames/f'{i:04d}', profile=profile)
         path = root/'study.json'
         spec = json.loads(path.read_text(encoding='utf8'))
         spec['motion'] = dict(count=count,dt_s=dt,start=start,per_frame=rate)
@@ -161,7 +171,7 @@ def export(context, *, compare=False, plan=None):
         scene.frame_set(frame,subframe=sub)
 
 
-def _export(context, *, compare=False, plan=None, destination=None):
+def _export(context, *, profile, compare=False, plan=None, destination=None):
     start = time.perf_counter()
     settings = context.scene.srt
     if context.mode != 'OBJECT':
@@ -211,7 +221,7 @@ def _export(context, *, compare=False, plan=None, destination=None):
                 configs[name] = _write(context, folder, time.perf_counter(), angle,
                     deterministic=True,terrain=terrain, panel_merge=(name=='panels'),
                     audit=panel_study or task!='legacy', baseline=(panel_study and name=='reference'),
-                    fingerprints=fingerprints if name=='reference' else None)
+                    fingerprints=fingerprints if name=='reference' else None, profile=profile)
             limits = dict(gain_db=settings.gain_tol, delay_ns=settings.delay_tol,
                           nmse_db=settings.nmse_tol, bandwidth_mhz=settings.bandwidth,
                           tones=65)
@@ -234,7 +244,7 @@ def _export(context, *, compare=False, plan=None, destination=None):
                 folder.mkdir()
                 details = []
                 cfg = _write(context,folder,time.perf_counter(),.12,deterministic=True,audit=True,
-                             adaptive=(guard,fingerprints,details))
+                             adaptive=(guard,fingerprints,details), profile=profile)
                 configs['adaptive'] = cfg
                 supported = not settings.refraction and settings.depth<=1
                 limits['adaptive'] = dict(objects=details,require_zero=strict,certified=supported,
@@ -275,12 +285,13 @@ def _export(context, *, compare=False, plan=None, destination=None):
         elif plan is not None:
             from . import experiments
             config = _write(context,root,start,0.,deterministic=True,audit=True,plan=plan,
-                            use_cache=settings.use_geometry_cache)
+                            use_cache=settings.use_geometry_cache, profile=profile)
             experiments.validate(plan,config,MAX_GHZ)
             (root/'plan.json').write_text(json.dumps(plan,indent=2,allow_nan=False),encoding='utf8')
         else:
             angle = .001 if settings.simplify and settings.ray_mode!='planes' else 0.
-            _write(context, root, start, angle, use_cache=settings.use_geometry_cache and not angle)
+            _write(context, root, start, angle, use_cache=settings.use_geometry_cache and not angle,
+                   profile=profile)
     except Exception:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -289,7 +300,7 @@ def _export(context, *, compare=False, plan=None, destination=None):
 
 def _write(context, root, start, angle, deterministic=False,terrain=None, *,
            panel_merge=False, audit=False, baseline=False,plan=None,fingerprints=None,adaptive=None,
-           use_cache=False):
+           use_cache=False, profile=None):
     s = context.scene.srt
     unit = context.scene.unit_settings.scale_length
     context.view_layer.update()
@@ -321,9 +332,9 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
     if grid and len(set(positions['RX']))!=len(positions['RX']):
         raise ValueError('网格坐标在单精度下重叠，请增大间距或启用以 TX 为原点')
     (root / 'meshes').mkdir()
-    profile = zijingang.PROFILE_VERSION if s.zijingang else None
+    mapping_hash = profile.sha256 if profile is not None else None
     check_start = time.perf_counter()
-    key = mesh_cache.signature(deps, unit, origin, s, profile) if use_cache else None
+    key = mesh_cache.signature(deps, unit, origin, s, mapping_hash) if use_cache else None
     cached = mesh_cache.restore(key, root) if use_cache else None
     check_s = time.perf_counter() - check_start
     if cached:
@@ -331,7 +342,7 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
         terrain_index = None
     else:
         materials, stats, terrain_index = _geometry(
-            deps, root, s, unit, origin, angle, terrain, panel_merge, fingerprints, adaptive)
+            deps, root, s, unit, origin, angle, terrain, panel_merge, fingerprints, adaptive, profile)
     if plan is None or grid:
         for m in materials:
             kind = m['itu']
@@ -348,11 +359,11 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
                   deterministic=deterministic, solver=dict(max_depth=s.depth, samples_per_src=s.samples,
                   max_num_paths_per_src=s.cap, seed=s.seed, refraction=s.refraction))
     if profile is not None:
-        config['material_profile'] = dict(name='zijingang', version=profile)
+        config['material_profile'] = dict(version=material_mapping.VERSION, sha256=mapping_hash)
     return _write_config(context, root, config, adaptive, terrain, terrain_index, audit, baseline, plan)
 
 
-def _geometry(deps, root, s, unit, origin, angle, terrain, panel_merge, fingerprints, adaptive):
+def _geometry(deps, root, s, unit, origin, angle, terrain, panel_merge, fingerprints, adaptive, profile):
     batches = {}
     terrain_index = None
     stats = dict(input_triangles=0, degenerate=0, mesh_instances=0, fallback_triangles=0)
@@ -370,7 +381,7 @@ def _geometry(deps, root, s, unit, origin, angle, terrain, panel_merge, fingerpr
         try:
             xyz, tri, slots = bake(mesh, world, 0. if adaptive else angle, stats)
             media = {int(i):radio(obj.material_slots[int(i)].material
-                                if i<len(obj.material_slots) else None,s,obj.name) for i in np.unique(slots)}
+                                if i<len(obj.material_slots) else None, s, obj.name, profile) for i in np.unique(slots)}
             if fingerprints is not None or adaptive:
                 digest = hashlib.sha256()
                 for data in (xyz,tri,slots):
@@ -409,7 +420,7 @@ def _geometry(deps, root, s, unit, origin, angle, terrain, panel_merge, fingerpr
             stats['mesh_instances'] += 1
             for i in np.unique(slots):
                 kind, thickness, fallback = media[int(i)]
-                if kind == zijingang.EXCLUDE:
+                if kind == material_mapping.EXCLUDE:
                     if is_ground:
                         raise ValueError("指定的保护地形被材质方案排除")
                     stats['excluded_triangles'] = stats.get('excluded_triangles', 0) + int((slots == i).sum())

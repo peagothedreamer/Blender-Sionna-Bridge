@@ -23,8 +23,9 @@ class RadioSettings(bpy.types.PropertyGroup):
     fallback: EnumProperty(name="默认材质", items=TYPES)
     thickness: FloatProperty(name="默认厚度 (m)", default=.1, min=.0001, precision=4)
     strict: BoolProperty(name="拒绝未映射材质")
-    zijingang: BoolProperty(name="紫金港材质映射", default=False,
-        description="仅用于紫金港 Atlas。自动材质按场景名称映射，水面按湿地近似，排除树冠、人车等。手工指定优先")
+    material_mapping: StringProperty(name="材质映射 JSON", subtype='FILE_PATH',
+        options=lab_ui.RELATIVE_PATH,
+        description="按对象名或材质名匹配自动材质。手动指定优先。每次导出重新读取，留空使用内置识别规则")
     use_geometry_cache: BoolProperty(name="复用已导出网格", default=True,
         description="普通完整网格与批量任务复用经过校验的场景，移动站点仍重新追踪。SSH 命中时跳过网格上传")
     simplify: BoolProperty(name="合并近共面三角形", default=False,
@@ -294,8 +295,8 @@ class SRT_OT_action(bpy.types.Operator):
                           f" · 默认材质 {stats['fallback_triangles']}")
                 if stats.get('geometry_cache') == 'hit':
                     status = "复用网格 · " + status
-                if stats.get('excluded_triangles'):
-                    s.detail = f"紫金港映射 · 排除 {stats['excluded_triangles']} 面"
+                if s.material_mapping:
+                    s.detail = f"已应用外部材质映射 · 排除 {stats.get('excluded_triangles', 0)} 面"
                 if self.action == 'CHECK':
                     shutil.rmtree(root)
                     s.status = status
@@ -355,10 +356,7 @@ class SRT_PT_bridge(bpy.types.Panel):
                 if mat:
                     box.prop(mat, 'srt_type')
                     box.prop(mat, 'srt_thickness')
-        box.prop(s, 'zijingang')
-        if s.zijingang:
-            box.label(text="湿地近似水面 · 适用 1–10 GHz", icon='INFO')
-            box.label(text="排除树冠、人车等 · 未做实测校准")
+        box.prop(s, 'material_mapping')
         box.prop(s, 'strict')
         if not s.strict:
             box.prop(s, 'fallback')

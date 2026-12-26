@@ -2,7 +2,7 @@
 
 Blender 无线信道仿真插件。将场景、收发站和材料参数导出为 Sionna RT 可以读取的 XML、PLY 和 JSON，在独立的本机或远端进程中求解。
 
-**[下载 Sionna Bridge 1.5.0 安装包](https://github.com/peagothedreamer/Blender-Sionna-Bridge/releases/download/v1.5.0/sionna_bridge-1.5.0.zip)** · [发布说明](https://github.com/peagothedreamer/Blender-Sionna-Bridge/releases/latest)
+**[下载 Sionna Bridge 1.6.0 安装包](https://github.com/peagothedreamer/Blender-Sionna-Bridge/releases/download/v1.6.0/sionna_bridge-1.6.0.zip)** · [发布说明](https://github.com/peagothedreamer/Blender-Sionna-Bridge/releases/latest)
 
 ## 安装
 
@@ -34,18 +34,38 @@ python -m pip install -r requirements.txt
 
 ## 复用网格
 
-1.5.0 默认启用“复用已导出网格”。完整网格导出、扫描与三维覆盖使用相同的校验规则。逐材质缓冲写入顶点与三角面，最多暂存约 32 MiB。每次运行都产生独立任务目录。
+默认启用“复用已导出网格”。完整网格导出、扫描与三维覆盖使用相同的校验规则。逐材质缓冲写入顶点与三角面，最多暂存约 32 MiB。每次运行都产生独立任务目录。
 
 - **移动 TX 或 RX**　同一 Blender 会话和输出目录内，插件对上次完整导出的求值网格、实例变换、材质、场景单位和坐标原点重新计算指纹。匹配后复制并核验 XML 与 PLY。插件按当前站点、功率、阵列和求解设置重写任务，重新追踪全部路径。
 - **需要重建时**　几何或材质变化、源文件损坏或丢失时重新导出。勾选“以首个 TX 为原点”后移动首个 TX 也会重建。近共面简化和模型筛选单独计算，避免复用依赖站点的候选。可在面板中清除本机索引，原有任务文件保留。
 - **远端**　SSH 模式在服务器的 `~/blender-sionna-bridge/geometry_cache` 按几何文件内容记录源任务编号。命中后在新任务中复制并核验几何，只上传新站点配置、任务计划和求解代码。找不到源任务或核验失败时重新上传。取消“复用已导出网格”可跳过本机与远端复用。
 - **核对结果**　`job.json` 中的 `stats.geometry_cache` 和 `transfer.json` 中的 `geometry_cache` 分别记录本机及远端状态，`hit` 表示命中，`miss` 表示重建或上传。远端传输记录的 `uploaded_geometry_bytes` 只计算 XML 和 PLY。
 
-## 紫金港 Atlas 材质
+## 外部材质映射
 
-打开原始校区工程，在 Sionna 面板勾选“紫金港材质映射”，建议同时勾选“拒绝未映射材质”。该方案默认关闭，只在导出时解析自动材质。手工指定 ITU 材质优先。可在 [映射表](sionna_bridge/zijingang.py) 核对规则。一般场景请保持关闭。
+在 **N → Sionna → 材质映射 JSON** 选择 UTF-8 文件（最大 1 MiB），然后点击“场景检查”。路径留空时使用内置识别规则。路径可用绝对路径或相对于已保存工程的 `//materials.json`。选择配置不会改写 Blender 材质。
 
-这是室外静态近似。水面使用湿地，草地使用中等干燥地面，两种地面模型将校区适用载频限制在 1–10 GHz。屋顶、外立面、玻璃、金属、路面等按原材质名称分类，厚度沿用插件材质属性。树干保留，排除树冠、灌木、行人、车辆、地面标线、天鹅、旗面、涟漪与示意远山。排除面数见 `stats.excluded_triangles`，回退面数见 `stats.fallback_triangles`。这些规则未校准植被衰减、真实材料或动态遮挡，不能把离散探针比例当作实测面积覆盖率。
+下面的示例将窗格、立柱和楼板映射到对应的 ITU 材质，并排除仅用于展示的对象。
+
+```json
+{
+  "version": 1,
+  "strip_numeric_suffix": true,
+  "objects": {
+    "展示辅助_*": "EXCLUDE",
+    "立柱_*": "metal"
+  },
+  "materials": {
+    "窗格": "glass",
+    "楼板": "concrete"
+  }
+}
+```
+
+- **优先级**　手动指定的 ITU 材质优先。自动材质依次尝试对象名、材质名、内置 ITU 名识别。仍未匹配时使用默认材质，勾选“拒绝未映射材质”则停止导出。厚度沿用 Blender 材质属性，无材质槽时使用默认厚度。
+- **匹配规则**　`objects` 和 `materials` 至少提供一组非空规则。匹配完整名称，忽略大小写。每组先查精确名称，再按文件顺序取第一条匹配的通配规则。`*` 匹配任意长度文本，`?` 匹配单个字符，`[0-9]` 匹配一位数字。可选项 `strip_numeric_suffix` 默认为 `false`。启用后会从规则名与场景名称末尾各去掉一次 `.001` 等三位及以上数字后缀。
+- **目标值**　使用 [支持的 ITU 类型](sionna_bridge/material_mapping.py) 或 `EXCLUDE`。后者排除命中的三角面。可通过任务中的 `stats.excluded_triangles` 和 `stats.fallback_triangles` 核对排除和回退情况。
+- **校验和复用**　每次导出读取一次配置，文件缺失或格式无效会停止导出。文件内容改变后会重新生成网格。任务的 `material_profile` 记录配置版本和 SHA-256 摘要。SSH 求解使用导出的材质和网格，无需上传配置文件或本地路径。
 
 ## 按任务简化网格
 
