@@ -74,6 +74,7 @@ class SRT_LabSettings(bpy.types.PropertyGroup):
     high: FloatProperty(name='上限',default=-30.)
     threshold: FloatProperty(name='覆盖阈值',default=-90.)
     probe: IntProperty(name='探针号',default=1,min=1)
+    marker_m: FloatProperty(name='RX 标记宽度 (m)',default=.25,min=.001,precision=3)
     coverage_text: StringProperty(options=SESSION)
     coverage_stats: StringProperty(options=SESSION)
     batch_ghz: StringProperty(name='载频 (GHz)',default='')
@@ -221,6 +222,7 @@ def load_result(scene,context=None):
     else:
         s.status,s.detail = '已载入已有结果',f"{len(report['links'])} 条链路"
     s.last = str(root)
+    s.budget_model,s.budget_link = 0,1
     view.clear(scene,'paths')
     view.clear(scene,'map')
     if lab.series_kind!='grid':
@@ -339,29 +341,59 @@ def difference_action(context):
 
 def grid_action(context,draw):
     scene = context.scene
-    root,_ = current(scene)
+    root,number = current(scene)
     lab = scene.srt_lab
-    path = root/'series'/'coverage.npz'
-    if not path.is_file() or not channel.load(path.parent/'manifest.json')['complete']:
-        raise ValueError('请先计算三维覆盖或载入已有网格任务')
-    data = channel.read(path)
+    if bridge()._jobs:
+        raise ValueError('请等待当前求解结束')
+    series = (root/'series').is_dir() or (root/'plan.json').is_file()
+    prefix = warning = ''
+    if series:
+        path = root/'series'/'coverage.npz'
+        if not path.is_file() or not channel.load(path.parent/'manifest.json')['complete']:
+            raise ValueError('请先计算三维覆盖或载入已有网格任务')
+        data = channel.read(path)
+    else:
+        cfg,report,path = channel.entry(root,number)
+        data = coverage_map.receivers(cfg,report,lab.marker_m)
+        with np.load(path,allow_pickle=False) as z:
+            if any(z[key].tolist()!=data[key] for key in ('tx','rx')):
+                raise ValueError('覆盖站点与 CIR 不匹配')
+        prefix = f"{cfg['frequency_hz']*1.e-9:g} GHz · "
+        if set(channel.warnings_for(report))-{'capacity'}:
+            warning = ' · 有核验提示'
+        elif 'candidates' not in report:
+            warning = ' · 容量未核验'
+    if not draw:
+        p = coverage_map.probe(data,lab.probe,lab.map_tx,lab.metric)
     link_preview.release(scene)
     view.clear(scene,'paths')
     u = 'dBm' if lab.metric=='rx_dbm' else 'dB'
     if draw:
-        obj,stats = view.coverage(context,data,lab)
+        layer = lab.layer
+        try:
+            if not series:
+                lab.layer = 0
+            obj,stats = view.coverage(context,data,lab)
+        finally:
+            if not series:
+                lab.layer = layer
         stations.remember(scene)
         ratio = f"{stats['ratio']:.1%}" if stats['ratio'] is not None else '无可用点'
-        lab.coverage_text = f"≥ {lab.threshold:g} {u} · {stats['over']}/{stats['eligible']} · {ratio}"
-        lab.coverage_stats = f"灰色无信号 {stats['missing']} · 粉色触顶剔除 {stats['flagged']}"
+        lab.coverage_text = prefix+f"≥ {lab.threshold:g} {u} · {stats['over']}/{stats['eligible']} · {ratio}"
+        lab.coverage_stats = f"灰色无信号 {stats['missing']} · 粉色触顶剔除 {stats['flagged']}"+warning
         return lab.coverage_text
-    p = coverage_map.probe(data,lab.probe,lab.map_tx,lab.metric)
-    lab.number,lab.rx,lab.tx = p['run'],p['rx'],p['tx'] or 1
-    stations.remember(scene,data['tx'][lab.tx-1] if p['tx'] else '','#'+str(lab.probe),p['xyz_m'])
+    if series:
+        lab.number = p['run']
+    lab.rx,lab.tx = p['rx'],p['tx'] or 1
+    name = '#'+str(lab.probe) if series else data['rx'][lab.rx-1]
+    if not series:
+        scene.srt.budget_link = (lab.rx-1)*len(data['tx'])+lab.tx
+    stations.remember(scene,data['tx'][lab.tx-1] if p['tx'] else '',name,
+                      p['xyz_m'] if series else None)
     xyz = ', '.join(f'{x:.3f}' for x in p['xyz_m'])
     v = f"{p['value']:.2f} {u}" if p['active'] else '无有效信号'
-    lab.coverage_text = f"#{lab.probe} · {v}"+(' · 容量触顶' if p['flagged'] else '')
-    lab.coverage_stats = f'({xyz}) m'
+    lab.coverage_text = f"{prefix}{name} · {v}"+(' · 容量触顶' if p['flagged'] else '')
+    lab.coverage_stats = f'({xyz}) m'+warning
     return lab.coverage_text
 
 
@@ -589,20 +621,29 @@ class SRT_PT_grid(LabPanel,bpy.types.Panel):
         button(row,'GRID','上传并计算覆盖' if s.backend=='SSH' else '本机计算覆盖','PLAY')
         status(col,context.scene)
         box = col.box()
+        discrete = bool(s.last and not l.series_kind)
+        if discrete:
+            box.label(text='当前结果 · RX 离散点，不插值')
+            if s.sweep_labels:
+                box.prop(s,'preview_band',text='扫频序号')
+            box.prop(l,'marker_m')
         box.prop(l,'metric')
-        box.label(text='TX 0 逐点取最大值 · 层 0 显示全部')
-        props(box.row(align=True),l,'map_tx','layer')
-        if not l.layer:
-            box.prop(l,'fill')
+        if discrete:
+            box.prop(l,'map_tx',text='覆盖 TX（0 取最大值）')
+        else:
+            box.label(text='TX 0 逐点取最大值 · 层 0 显示全部')
+            props(box.row(align=True),l,'map_tx','layer')
+            if not l.layer:
+                box.prop(l,'fill')
         box.prop(l,'auto_scale')
         if not l.auto_scale:
             props(box.row(align=True),l,'low','high')
         gradient(box,l.low,l.high,'dBm' if l.metric=='rx_dbm' else 'dB')
         props(box.row(align=True),l,'threshold','front')
-        button(box,'MAP','绘制覆盖热力图','MESH_GRID')
+        button(box,'MAP','绘制 RX 覆盖点' if discrete else '绘制覆盖热力图','MESH_GRID')
         row = box.row(align=True)
-        row.prop(l,'probe')
-        button(row,'PROBE','选中探针链路')
+        row.prop(l,'probe',text='RX 序号' if discrete else '探针号')
+        button(row,'PROBE','选中 RX 链路' if discrete else '选中探针链路')
         if l.coverage_text:
             box.label(text=l.coverage_text)
             box.label(text=l.coverage_stats)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bake the evaluated view layer into metre-space radio meshes."""
 import json
+import hashlib
 import shutil
 import tempfile
 import time
@@ -11,15 +12,20 @@ import bmesh
 import bpy
 import numpy as np
 from .solver import MAX_GHZ
+from . import mesh_cache, zijingang
 
 MATERIALS = ("concrete", "brick", "glass", "metal", "wood", "plasterboard",
              "ceiling_board", "chipboard", "plywood", "marble", "asphalt_concrete",
              "very_dry_ground", "medium_dry_ground", "wet_ground")
 
 
-def radio(mat, settings):
+def radio(mat, settings, object_name=''):
     if mat and mat.srt_type != 'AUTO':
         return mat.srt_type, round(mat.srt_thickness, 6), False
+    if settings.zijingang:
+        kind = zijingang.resolve(mat.name if mat else '', object_name)
+        if kind:
+            return kind, round(mat.srt_thickness if mat else settings.thickness, 6), False
     name = mat.name.lower().split('.')[0].replace('itu_', '').replace('itu-', '') if mat else ''
     if name in MATERIALS:
         return name, round(mat.srt_thickness, 6), False
@@ -29,12 +35,16 @@ def radio(mat, settings):
 
 
 class Batch:
-    """Spool two binary streams, so memory is bounded by the largest instance."""
+    """Stage small writes in memory without keeping file handles open between instances."""
     def __init__(self, root, index, key):
         self.id = f'{index:04d}-{key[0]}'
         self.key = key
         self.vertices = self.faces = 0
         self.parts = [root / 'meshes' / (self.id + ext) for ext in ('.v', '.f')]
+        # At most 32 MiB of pending data across one export. Unusually many
+        # thickness variants can still stream directly without reserving RAM.
+        self._limit = 256 * 1024 if index < 64 else 0
+        self._pending = bytearray(), bytearray()
 
     def append(self, xyz, triangles):
         indices, inverse = np.unique(triangles.ravel(), return_inverse=True)
@@ -43,9 +53,17 @@ class Batch:
         faces = np.empty(len(triangles), dtype=[('n', 'u1'), ('xyz', '<i4', (3,))])
         faces['n'] = 3
         faces['xyz'] = inverse.reshape(-1, 3) + self.vertices
-        for path, block in zip(self.parts, (xyz[indices], faces)):
-            with path.open('ab') as stream:
-                block.tofile(stream)
+        for path, pending, block in zip(self.parts, self._pending, (xyz[indices], faces)):
+            if not block.nbytes:
+                continue
+            if len(pending) + block.nbytes <= self._limit:
+                pending.extend(memoryview(block).cast('B'))
+            else:
+                # Stream a large contiguous array directly, avoiding a bytes copy.
+                with path.open('ab') as stream:
+                    stream.write(pending)
+                    stream.write(block)
+                pending.clear()
         self.vertices += len(indices)
         self.faces += len(faces)
 
@@ -56,10 +74,13 @@ class Batch:
                           "property float x\nproperty float y\nproperty float z\n"
                           f"element face {self.faces}\nproperty list uchar int vertex_indices\n"
                           "end_header\n").encode('ascii'))
-            for part in self.parts:
-                with part.open('rb') as src:
-                    shutil.copyfileobj(src, stream)
-                part.unlink()
+            for part, pending in zip(self.parts, self._pending):
+                if part.exists():
+                    with part.open('rb') as src:
+                        shutil.copyfileobj(src, stream)
+                    part.unlink()
+                stream.write(pending)
+                pending.clear()
         bid = 'mat-' + self.id
         bsdf = ET.SubElement(scene, 'bsdf', type='itu-radio-material', id=bid)
         ET.SubElement(bsdf, 'string', name='type', value=self.key[0])
@@ -105,6 +126,42 @@ def bake(mesh, world, angle, stats):
 
 
 def export(context, *, compare=False, plan=None):
+    s = context.scene.srt
+    if not compare or s.simplify_task != 'doppler':
+        return _export(context,compare=compare,plan=plan)
+    if plan is not None or s.multi_band or s.ray_mode=='planes' or s.panel_merge or (s.verify and s.terrain):
+        raise ValueError('微多普勒需要单载频、普通角度简化和动画场景。请关闭扫频、规则平面与地形保护')
+    scene = context.scene
+    frame,sub = scene.frame_current,scene.frame_subframe
+    count,rate = s.motion_count,s.motion_rate
+    start = frame+sub
+    dt = scene.render.fps_base / (scene.render.fps * rate)
+    if start+(count-1)/rate > scene.frame_end + 1.e-6:
+        raise ValueError('动画剩余帧数不足，请前移时间轴或提高每帧采样次数')
+    root = None
+    try:
+        root = _export(context,compare=True)
+        frames = root/'frames'
+        frames.mkdir()
+        for i in range(1,count):
+            at = start+i/rate
+            base = int(np.floor(at))
+            scene.frame_set(base,subframe=at-base)
+            _export(context,compare=True,destination=frames/f'{i:04d}')
+        path = root/'study.json'
+        spec = json.loads(path.read_text(encoding='utf8'))
+        spec['motion'] = dict(count=count,dt_s=dt,start=start,per_frame=rate)
+        path.write_text(json.dumps(spec,indent=2,allow_nan=False),encoding='utf8')
+        return root
+    except Exception:
+        if root is not None:
+            shutil.rmtree(root)
+        raise
+    finally:
+        scene.frame_set(frame,subframe=sub)
+
+
+def _export(context, *, compare=False, plan=None, destination=None):
     start = time.perf_counter()
     settings = context.scene.srt
     if context.mode != 'OBJECT':
@@ -121,13 +178,20 @@ def export(context, *, compare=False, plan=None):
         raise ValueError("请先保存 .blend 或选择绝对输出路径")
     base = Path(bpy.path.abspath(settings.directory)).resolve()
     base.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix='rt_', dir=base))
+    root = destination or Path(tempfile.mkdtemp(prefix='rt_', dir=base))
+    if destination is not None:
+        root.mkdir()
     try:
         if compare:
             from . import geometry, panels
             panel_study = settings.panel_merge or settings.ray_mode == 'planes'
             verify = settings.verify or panel_study
             terrain = settings.terrain if verify else None
+            task = settings.simplify_task
+            adaptive = task in ('coverage','localization','coherent') and not terrain and not panel_study
+            strict = adaptive and settings.require_zero
+            if strict and (settings.refraction or settings.depth>1):
+                raise ValueError('几何零误差模式要求最大深度 0 或 1，并关闭折射')
             if terrain and panel_study:
                 raise ValueError("规则平面对照与高度场保护不能同时使用，请清空保护地形或改用稀疏候选")
             if verify and settings.samples<2:
@@ -137,16 +201,46 @@ def export(context, *, compare=False, plan=None):
                 levels = {'reference': 0.}
             elif panel_study:
                 levels = {'reference': 0., 'panels': 0.}
+            elif strict:
+                levels = {'reference': 0.}
             configs = {}
+            fingerprints = [] if adaptive else None
             for name, angle in levels.items():
                 folder = root / name
                 folder.mkdir()
                 configs[name] = _write(context, folder, time.perf_counter(), angle,
                     deterministic=True,terrain=terrain, panel_merge=(name=='panels'),
-                    audit=panel_study, baseline=(panel_study and name=='reference'))
+                    audit=panel_study or task!='legacy', baseline=(panel_study and name=='reference'),
+                    fingerprints=fingerprints if name=='reference' else None)
             limits = dict(gain_db=settings.gain_tol, delay_ns=settings.delay_tol,
                           nmse_db=settings.nmse_tol, bandwidth_mhz=settings.bandwidth,
                           tones=65)
+            if task != 'legacy':
+                limits['task'] = task
+            if task=='coverage':
+                # Freeze the displayed map threshold as a per-TX gain cutoff.
+                limits['coverage'] = dict(metric=lab.metric, threshold=lab.threshold,
+                    gain_thresholds={n['label']:lab.threshold-(n['dbm'] if lab.metric=='rx_dbm' else 0.)
+                                     for n in configs['reference']['nodes'] if n['role']=='TX'})
+            if task=='doppler':
+                limits['doppler_hz'] = settings.doppler_tol
+            if adaptive:
+                from . import path_guard
+                from .accuracy import model_fingerprint
+                ref = configs['reference']
+                meshes = (geometry.read_mesh(root/'reference'/'meshes'/m['file']) for m in ref['materials'])
+                guard = path_guard.prepare(meshes,ref['nodes'])
+                folder = root/'adaptive'
+                folder.mkdir()
+                details = []
+                cfg = _write(context,folder,time.perf_counter(),.12,deterministic=True,audit=True,
+                             adaptive=(guard,fingerprints,details))
+                configs['adaptive'] = cfg
+                supported = not settings.refraction and settings.depth<=1
+                limits['adaptive'] = dict(objects=details,require_zero=strict,certified=supported,
+                    scope='opaque_los_single_specular', path_set_unchanged=supported,
+                    peak_abs=0. if supported else None,
+                    fingerprints={k:model_fingerprint(root/k,configs[k]) for k in ('reference','adaptive')})
             if verify:
                 if terrain:
                     if settings.trace_guard and (len(configs['reference']['materials'])!=1
@@ -180,12 +274,13 @@ def export(context, *, compare=False, plan=None):
                                            encoding='utf8')
         elif plan is not None:
             from . import experiments
-            config = _write(context,root,start,0.,deterministic=True,audit=True,plan=plan)
+            config = _write(context,root,start,0.,deterministic=True,audit=True,plan=plan,
+                            use_cache=settings.use_geometry_cache)
             experiments.validate(plan,config,MAX_GHZ)
             (root/'plan.json').write_text(json.dumps(plan,indent=2,allow_nan=False),encoding='utf8')
         else:
             angle = .001 if settings.simplify and settings.ray_mode!='planes' else 0.
-            _write(context, root, start, angle)
+            _write(context, root, start, angle, use_cache=settings.use_geometry_cache and not angle)
     except Exception:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -193,7 +288,8 @@ def export(context, *, compare=False, plan=None):
 
 
 def _write(context, root, start, angle, deterministic=False,terrain=None, *,
-           panel_merge=False, audit=False, baseline=False,plan=None):
+           panel_merge=False, audit=False, baseline=False,plan=None,fingerprints=None,adaptive=None,
+           use_cache=False):
     s = context.scene.srt
     unit = context.scene.unit_settings.scale_length
     context.view_layer.update()
@@ -225,6 +321,38 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
     if grid and len(set(positions['RX']))!=len(positions['RX']):
         raise ValueError('网格坐标在单精度下重叠，请增大间距或启用以 TX 为原点')
     (root / 'meshes').mkdir()
+    profile = zijingang.PROFILE_VERSION if s.zijingang else None
+    check_start = time.perf_counter()
+    key = mesh_cache.signature(deps, unit, origin, s, profile) if use_cache else None
+    cached = mesh_cache.restore(key, root) if use_cache else None
+    check_s = time.perf_counter() - check_start
+    if cached:
+        materials, stats = cached
+        terrain_index = None
+    else:
+        materials, stats, terrain_index = _geometry(
+            deps, root, s, unit, origin, angle, terrain, panel_merge, fingerprints, adaptive)
+    if plan is None or grid:
+        for m in materials:
+            kind = m['itu']
+            if s.ghz > MAX_GHZ.get(kind, 100):
+                raise ValueError(f"{kind} 不支持当前载频，最高 {MAX_GHZ[kind]} GHz")
+    if use_cache:
+        if not cached:
+            mesh_cache.remember(key, root, materials, stats)
+        stats.update(geometry_cache='hit' if cached else 'miss', cache_check_s=check_s)
+    stats.update(export_s=time.perf_counter()-start)
+    config = dict(schema=1, frequency_hz=round(s.ghz, 6)*1e9, origin_m=origin.tolist(),
+                  metres_per_unit=unit, nodes=nodes, materials=materials, stats=stats,
+                  tx_ant=s.tx_ant, rx_ant=s.rx_ant, simplify=bool(angle or panel_merge), angle_rad=angle,
+                  deterministic=deterministic, solver=dict(max_depth=s.depth, samples_per_src=s.samples,
+                  max_num_paths_per_src=s.cap, seed=s.seed, refraction=s.refraction))
+    if profile is not None:
+        config['material_profile'] = dict(name='zijingang', version=profile)
+    return _write_config(context, root, config, adaptive, terrain, terrain_index, audit, baseline, plan)
+
+
+def _geometry(deps, root, s, unit, origin, angle, terrain, panel_merge, fingerprints, adaptive):
     batches = {}
     terrain_index = None
     stats = dict(input_triangles=0, degenerate=0, mesh_instances=0, fallback_triangles=0)
@@ -233,18 +361,40 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
             raise ValueError("规则平面合并不能同时使用角度或高度场简化")
         from .panels import reduce_panels
         stats.update(panel_removed=0, panel_s=0.)
-    for inst in deps.object_instances:
+    for inst in mesh_cache.instances(deps):
         obj = inst.object
-        if obj.type != 'MESH' or obj.srt_role != 'GEOMETRY' or not inst.show_self:
-            continue
-        if inst.is_instance and inst.parent and inst.parent.srt_role != 'GEOMETRY':
-            continue
         world = np.array(inst.matrix_world, dtype=float)
         world[:3] *= unit
         world[:3, 3] -= origin
         mesh = obj.to_mesh()
         try:
-            xyz, tri, slots = bake(mesh, world, angle, stats)
+            xyz, tri, slots = bake(mesh, world, 0. if adaptive else angle, stats)
+            media = {int(i):radio(obj.material_slots[int(i)].material
+                                if i<len(obj.material_slots) else None,s,obj.name) for i in np.unique(slots)}
+            if fingerprints is not None or adaptive:
+                digest = hashlib.sha256()
+                for data in (xyz,tri,slots):
+                    digest.update(np.ascontiguousarray(data))
+                identity = (obj.name,digest.digest(),media)
+                if fingerprints is not None:
+                    fingerprints.append(identity)
+                else:
+                    guard,expected,rows = adaptive
+                    if len(rows)>=len(expected) or expected[len(rows)]!=identity:
+                        raise ValueError('导出期间场景发生变化，请冻结几何后重试')
+                    alt,faces,indices = bake(mesh,world,angle,dict(input_triangles=0,degenerate=0))
+                    row = dict(object=obj.name,original=len(tri),selected=len(tri),angle_rad=0.)
+                    if 0<len(faces)<len(tri) and set(indices)==set(slots):
+                        test = guard.check(xyz,tri,alt,faces)
+                        row['affected_count'] = len(test['affected'])
+                        test['affected'] = test['affected'][:16]
+                        row.update(test)
+                        if test['safe']:
+                            xyz,tri,slots = alt,faces,indices
+                            row.update(selected=len(tri),angle_rad=angle)
+                    else:
+                        row['reason'] = 'no_reduction_or_material_change'
+                    rows.append(row)
             if panel_merge:
                 t0 = time.perf_counter()
                 before = len(tri)
@@ -258,10 +408,12 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
                 terrain_index = len(batches)
             stats['mesh_instances'] += 1
             for i in np.unique(slots):
-                mat = obj.material_slots[int(i)].material if i < len(obj.material_slots) else None
-                kind, thickness, fallback = radio(mat, s)
-                if (plan is None or grid) and s.ghz > MAX_GHZ.get(kind, 100):
-                    raise ValueError(f"{kind} 不支持当前载频，最高 {MAX_GHZ[kind]} GHz")
+                kind, thickness, fallback = media[int(i)]
+                if kind == zijingang.EXCLUDE:
+                    if is_ground:
+                        raise ValueError("指定的保护地形被材质方案排除")
+                    stats['excluded_triangles'] = stats.get('excluded_triangles', 0) + int((slots == i).sum())
+                    continue
                 key = (kind, thickness, is_ground)
                 if key not in batches:
                     batches[key] = Batch(root, len(batches), key[:2])
@@ -271,6 +423,8 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
                     stats['fallback_triangles'] += len(faces)
         finally:
             obj.to_mesh_clear()
+    if adaptive and len(adaptive[1])!=len(adaptive[2]):
+        raise ValueError('导出期间场景物体数发生变化')
     if not batches:
         raise ValueError("没有可导出的有效网格")
     scene = ET.Element('scene', version='2.1.0')
@@ -278,14 +432,15 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
     ET.indent(scene)
     ET.ElementTree(scene).write(root / 'scene.xml', encoding='utf-8')
     stats.update(output_triangles=sum(b.faces for b in batches.values()),
-                 mesh_bytes=sum(m['bytes'] for m in materials), shapes=len(materials),
-                 export_s=time.perf_counter()-start)
-    config = dict(schema=1, frequency_hz=round(s.ghz, 6)*1e9, origin_m=origin.tolist(),
-                  metres_per_unit=unit, nodes=nodes, materials=materials, stats=stats,
-                  tx_ant=s.tx_ant, rx_ant=s.rx_ant, simplify=bool(angle or panel_merge), angle_rad=angle,
-                  deterministic=deterministic, solver=dict(max_depth=s.depth, samples_per_src=s.samples,
-                  max_num_paths_per_src=s.cap, seed=s.seed, refraction=s.refraction))
+                 mesh_bytes=sum(m['bytes'] for m in materials), shapes=len(materials))
+    return materials, stats, terrain_index
+
+
+def _write_config(context, root, config, adaptive, terrain, terrain_index, audit, baseline, plan):
+    s = context.scene.srt
     config['record_paths'] = True
+    if adaptive:
+        config['adaptive_objects'] = adaptive[2]
     lab = getattr(context.scene,'srt_lab',None)
     if lab and lab.arrays:
         from .array_model import settings,ports
@@ -297,7 +452,7 @@ def _write(context, root, start, angle, deterministic=False,terrain=None, *,
         config['scattering_coefficient'] = float(lab.scattering)
     if lab and lab.diffraction:
         config['solver'].update(diffraction=True,edge_diffraction=lab.edge)
-    if plan is not None and not grid:
+    if plan is not None and plan['kind'] != 'grid':
         config['frequency_hz'] = plan['ghz'][0]*1e9
     if terrain is not None:
         if terrain_index is None:

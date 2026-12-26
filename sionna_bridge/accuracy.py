@@ -1,13 +1,38 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compare coherent MIMO channels without aligning paths, delays or phases."""
 import json
+import hashlib
 import math
+import runpy
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 LEVELS = ('reference', 'planar', 'coarse')
+TASKS = ('legacy', 'coverage', 'localization', 'coherent', 'doppler')
+
+
+@lru_cache(maxsize=1)
+def _bound_function():
+    # The worker also runs from a standalone directory under python -I or SSH.
+    return runpy.run_path(str(Path(__file__).with_name('channel_bounds.py')))['link_bounds']
+
+
+def _link_paths(cir, j, i):
+    keep = cir['valid'][j,i]
+    return cir['a'][j,:,i,:,:][...,keep], cir['tau_s'][j,i,keep]
+
+
+def model_fingerprint(folder, cfg):
+    """Bind an export-time geometry decision to the radios, XML and PLY bytes."""
+    key = hashlib.sha256(json.dumps(cfg,sort_keys=True,allow_nan=False).encode())
+    for file in [folder/'scene.xml',*(folder/'meshes'/m['file'] for m in cfg['materials'])]:
+        with file.open('rb') as f:
+            while chunk := f.read(1048576):
+                key.update(chunk)
+    return key.hexdigest()
 
 
 def features(cir, offsets):
@@ -38,34 +63,59 @@ def features(cir, offsets):
 
 
 def compare(ref, trial, limits):
+    task = limits.get('task','legacy')
+    if task not in TASKS:
+        raise ValueError('Unknown simplification task')
+    coherent = task in ('legacy','coherent','doppler')
     if ref['a'].shape[:4] != trial['a'].shape[:4]:
         raise ValueError('Array layout mismatch')
     offsets = np.linspace(-.5, .5, limits['tones'])*limits['bandwidth_mhz']*1e6
     links = []
     active = 0
-    for (key, left), (other, right) in zip(features(ref, offsets), features(trial, offsets),
-                                           strict=True):
+    for index, ((key, left), (other, right)) in enumerate(zip(
+            features(ref, offsets), features(trial, offsets), strict=True)):
         if key != other:
             raise ValueError('TX/RX order mismatch')
         link = dict(tx=key[0], rx=key[1], reference_active=left is not None,
                     candidate_active=right is not None, failed=[])
         links.append(link)
+        if task != 'legacy':
+            j,i = divmod(index,len(ref['tx']))
+            link['bounds'] = _bound_function()(*_link_paths(ref,j,i), *_link_paths(trial,j,i),
+                                              limits['bandwidth_mhz']*1.e6,limits['tones'])
         active += int(left is not None)
         if left is None or right is None:
             if left is not right:
                 link['failed'].append('coverage')
             continue
         energy = float(np.vdot(left[3], left[3]).real)
-        if energy <= 0:
-            link['failed'].append('zero_reference_energy')
-            continue
         delta = left[3] - right[3]
         link.update(gain_db=abs(left[0]-right[0]), first_ns=abs(left[1]-right[1]),
-                    rms_ns=abs(left[2]-right[2]), nmse=float(np.vdot(delta, delta).real)/energy)
-        for metric, limit in [('gain_db', limits['gain_db']), ('first_ns', limits['delay_ns']),
-                              ('rms_ns', limits['delay_ns']), ('nmse', 10**(limits['nmse_db']/10))]:
+                    rms_ns=abs(left[2]-right[2]))
+        if energy > 0:
+            link['nmse'] = float(np.vdot(delta, delta).real)/energy
+        elif coherent:
+            link['failed'].append('zero_reference_energy')
+        checks = [('gain_db', limits['gain_db'])]
+        if task=='coverage' and 'coverage' in limits:
+            threshold = limits['coverage']['gain_thresholds'][key[0]]
+            if not math.isfinite(threshold):
+                raise ValueError('Invalid map threshold')
+            link.update(reference_covered=bool(left[0]>=threshold),candidate_covered=bool(right[0]>=threshold))
+            if link['reference_covered'] != link['candidate_covered']:
+                link['failed'].append('coverage_threshold')
+        if task != 'coverage':
+            checks += [('first_ns', limits['delay_ns']), ('rms_ns', limits['delay_ns'])]
+        threshold = 10**(limits['nmse_db']/10)
+        if coherent and energy > 0:
+            checks.append(('nmse',threshold))
+        for metric, limit in checks:
             if not math.isfinite(link[metric]) or link[metric] > limit:
                 link['failed'].append(metric)
+        if task in ('coherent','doppler'):
+            upper = link['bounds']['nmse']
+            if upper is None or not 0 <= upper <= threshold:
+                link['failed'].append('band_nmse')
     return dict(links=links, active=active,
                 passed=active > 0 and not any(row['failed'] for row in links))
 
@@ -352,8 +402,23 @@ def evaluate(root, solve, cpu, *, output=None, timer=None):
     start = time.perf_counter()
     root = Path(root)
     limits = json.loads((root/'study.json').read_text(encoding='utf8'))
+    limits.pop('motion',None)  # The worker selects one model across the complete clip.
     validation = limits.pop('validation',None)
     levels = ('reference','guarded','repaired') if validation and validation['mode']=='terrain' else LEVELS
+    adaptive = limits.pop('adaptive',None)
+    if adaptive is not None:
+        if validation and validation['mode'] != 'angle':
+            raise ValueError('Adaptive candidates require an angle comparison')
+        levels = ('reference','adaptive') if adaptive['require_zero'] else (*LEVELS,'adaptive')
+        if 'fingerprints' in adaptive:
+            for name in ('reference','adaptive'):
+                folder = root/name
+                cfg = json.loads((folder/'job.json').read_text(encoding='utf8'))
+                if model_fingerprint(folder,cfg)!=adaptive['fingerprints'][name]:
+                    raise ValueError('Scene changed after geometry checks. Export a new study.')
+                if adaptive['certified'] and (cfg['solver']['max_depth']>1 or any(
+                        cfg['solver'].get(k) for k in ('refraction','diffuse_reflection','diffraction'))):
+                    raise ValueError('Geometry bound does not cover these interactions')
     mirrors = None
     if validation and validation['mode']=='terrain' and 'trace_guard' in validation['geometry']:
         mirrors = validation['geometry'].pop('trace_guard')
@@ -429,8 +494,8 @@ def evaluate(root, solve, cpu, *, output=None, timer=None):
                     for i,check in enumerate(checks):
                         if not check['passed']:
                             model['trace_checks'][i]['issues'].append('path_mismatch')
-        if cfg.get('ray_mode','native')!='native':
-            if cfg['ray_mode']!='sparse':
+        if cfg.get('ray_mode','native')!='native' or cfg.get('audit_paths'):
+            if cfg.get('ray_mode','native') not in ('sparse','native'):
                 raise ValueError('Plane enumeration requires a panel comparison')
             reports = [json.loads((out/f'{name}{suffix}_result.json').read_text(encoding='utf8'))
                        for suffix in (('','_half') if validation else ('',))]
@@ -448,6 +513,16 @@ def evaluate(root, solve, cpu, *, output=None, timer=None):
             model.update(compare(reference, cir, limits))
             if validation:
                 decision(model,control,compare(low,secondary,limits),validation['geometry']['gates'][name])
+            if name=='adaptive':
+                model['geometry_bound'] = adaptive
+                if adaptive['certified']:
+                    for row in model['links']:
+                        # Equality of ideal paths implies equality of all defined metrics.
+                        value = 0. if row['reference_active'] and row['candidate_active'] else None
+                        row['geometry_bound'] = dict(peak_abs=0., gain_db=value,first_ns=value,rms_ns=value)
+                if adaptive['require_zero'] and not adaptive['certified']:
+                    model.setdefault('rejected_by',[]).append('uncertified')
+                    model['passed'] = False
     if mirrors is not None:
         guard_selection(models,levels)
     elif 'candidates' in models['reference']:
